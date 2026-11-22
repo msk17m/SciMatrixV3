@@ -144,6 +144,18 @@ _env_vip_emails = os.getenv("COMPLIMENTARY_VIP_EMAILS", "").strip()
 _raw_vip_emails = f"{_env_vip_emails},{_DEFAULT_VIP_EMAILS}" if _env_vip_emails else _DEFAULT_VIP_EMAILS
 COMPLIMENTARY_VIP_EMAILS = {e.strip().lower() for e in _raw_vip_emails.split(",") if e.strip()}
 
+
+def is_full_access_vip_email(email: str | None) -> bool:
+    """Returns True if the email is a core admin/reviewer account granted unlimited 999 credits across all features."""
+    if not email:
+        return False
+    clean = email.strip().lower()
+    return clean in COMPLIMENTARY_VIP_EMAILS or clean in {
+        "saqibkhan17may@gmail.com",
+        "aazib12j@gmail.com",
+        "mdsqkhan@gmail.com",
+    }
+
 # Supabase Integration
 SUPABASE_URL: str = (os.getenv("SUPABASE_URL") or "").strip()
 SUPABASE_PUBLISHABLE_KEY: str = (os.getenv("SUPABASE_PUBLISHABLE_KEY") or "").strip()

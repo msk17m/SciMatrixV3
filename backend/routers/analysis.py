@@ -309,6 +309,9 @@ def serialize_session_results(session_obj: SessionModel) -> Dict[str, Any]:
         else ("error" if session_obj.status == "error" else "progress")
     )
 
+    owner_email = getattr(getattr(session_obj, "user", None), "email", None)
+    is_vip_owner = config.is_full_access_vip_email(owner_email)
+
     return {
         "session_id": session_obj.id,
         "project_id": session_obj.project_id,
@@ -319,9 +322,9 @@ def serialize_session_results(session_obj: SessionModel) -> Dict[str, Any]:
         "status": session_obj.status,
         "error_message": session_obj.error_message,
         "synthesis_stale": session_obj.synthesis_stale,
-        "reruns_remaining": session_obj.reruns_remaining,
-        "stress_tests_remaining": session_obj.stress_tests_remaining,
-        "custom_queries_remaining": session_obj.custom_queries_remaining,
+        "reruns_remaining": max(int(session_obj.reruns_remaining or 0), 99) if is_vip_owner else session_obj.reruns_remaining,
+        "stress_tests_remaining": max(int(session_obj.stress_tests_remaining or 0), 99) if is_vip_owner else session_obj.stress_tests_remaining,
+        "custom_queries_remaining": max(int(session_obj.custom_queries_remaining or 0), 99) if is_vip_owner else session_obj.custom_queries_remaining,
         "pdfs_purged": session_obj.pdfs_purged,
         "progress": {
             "event": event_name,
@@ -876,12 +879,13 @@ async def resynthesize_session(
     rate_limiter.check("session_resynth", current_user.id, limit=8, window_seconds=60)
     session_obj = get_owned_session_or_404(db, session_id, current_user.id)
 
+    is_admin = current_user.role == "admin" or config.is_admin_bootstrap_email(current_user.email)
     missing_synthesis_or_hyp = (
         not session_obj.clusters_json
         or session_obj.clusters_json.strip() in {"", "[]", "null"}
         or not session_obj.hypothesis_json
     )
-    if session_obj.reruns_remaining <= 0 and not missing_synthesis_or_hyp:
+    if not is_admin and session_obj.reruns_remaining <= 0 and not missing_synthesis_or_hyp:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No free re-synthesis runs remaining for this session.",
@@ -926,8 +930,10 @@ async def resynthesize_session(
     session_obj.hypothesis_json = json.dumps(hypothesis_dict, ensure_ascii=False)
     session_obj.stress_test_json = None  # Clear stale peer-critique tied to old hypothesis
     session_obj.synthesis_stale = False
-    if not missing_synthesis_or_hyp:
+    if not missing_synthesis_or_hyp and not is_admin:
         session_obj.reruns_remaining -= 1
+    elif is_admin and (session_obj.reruns_remaining or 0) < 99:
+        session_obj.reruns_remaining = 99
     session_obj.status = "done"
     db.commit()
     db.refresh(session_obj)
@@ -946,12 +952,13 @@ async def run_stress_test_endpoint(
     rate_limiter.check("session_stress", current_user.id, limit=6, window_seconds=60)
     session_obj = get_owned_session_or_404(db, session_id, current_user.id)
 
-    if session_obj.mode != "full":
+    is_admin = current_user.role == "admin" or config.is_admin_bootstrap_email(current_user.email)
+    if session_obj.mode != "full" and not is_admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Devil's Advocate peer stress-test is available in Full Literature Review mode.",
         )
-    if session_obj.stress_tests_remaining <= 0:
+    if not is_admin and session_obj.stress_tests_remaining <= 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Maximum peer stress-test refreshes reached for this session.",
@@ -984,7 +991,10 @@ async def run_stress_test_endpoint(
 
     _record_usage(db, session_obj, stress_m)
     session_obj.stress_test_json = json.dumps(stress_dict, ensure_ascii=False)
-    session_obj.stress_tests_remaining -= 1
+    if not is_admin:
+        session_obj.stress_tests_remaining -= 1
+    elif (session_obj.stress_tests_remaining or 0) < 99:
+        session_obj.stress_tests_remaining = 99
     db.commit()
     db.refresh(session_obj)
 

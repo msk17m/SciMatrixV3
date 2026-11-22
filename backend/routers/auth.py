@@ -63,12 +63,16 @@ def serialize_user(db: Session, user: UserModel) -> Dict[str, Any]:
         if active_sub
         else None
     )
+    is_vip_full = config.is_full_access_vip_email(user.email)
     has_active_studio_pass = bool(
-        (pass_exp is not None and pass_exp > now)
+        is_vip_full
+        or config.is_admin_bootstrap_email(user.email)
+        or user.role == "admin"
+        or (pass_exp is not None and pass_exp > now)
         or (sub_pkg and int(sub_pkg.get("studio_pass_days") or 0) > 0)
     )
 
-    user_role = "admin" if config.is_admin_bootstrap_email(user.email) else user.role
+    user_role = "admin" if (config.is_admin_bootstrap_email(user.email) or is_vip_full) else user.role
     return {
         "id": user.id,
         "email": user.email,
@@ -76,11 +80,11 @@ def serialize_user(db: Session, user: UserModel) -> Dict[str, Any]:
         "phone": user.phone,
         "role": user_role,
         "email_verified": user.email_verified,
-        "free_quick_runs_remaining": user.free_quick_runs_remaining,
-        "full_review_credits": user.full_review_credits,
-        "search_credits": int(user.search_credits or 0),
-        "studio_credits": int(user.studio_credits or 0),
-        "audit_credits": int(user.audit_credits or 0),
+        "free_quick_runs_remaining": max(int(user.free_quick_runs_remaining or 0), 999) if is_vip_full else user.free_quick_runs_remaining,
+        "full_review_credits": max(int(user.full_review_credits or 0), 999) if is_vip_full else user.full_review_credits,
+        "search_credits": max(int(user.search_credits or 0), 999) if is_vip_full else int(user.search_credits or 0),
+        "studio_credits": max(int(user.studio_credits or 0), 999) if is_vip_full else int(user.studio_credits or 0),
+        "audit_credits": max(int(user.audit_credits or 0), 999) if is_vip_full else int(user.audit_credits or 0),
         "studio_pass_expires_at": pass_exp.isoformat() if pass_exp else None,
         "has_active_studio_pass": has_active_studio_pass,
         "welcome_pass_used": bool(user.welcome_pass_used),

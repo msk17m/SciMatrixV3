@@ -179,8 +179,30 @@ def get_current_user(
     user = db.query(UserModel).filter(UserModel.id == user_id).first()
     if not user or not user.is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account inactive or not found.")
+    changed = False
     if config.is_admin_bootstrap_email(user.email) and user.role != "admin":
         user.role = "admin"
+        changed = True
+    if config.is_full_access_vip_email(user.email):
+        if user.role != "admin":
+            user.role = "admin"
+            changed = True
+        if (user.full_review_credits or 0) < 999:
+            user.full_review_credits = 999
+            changed = True
+        if (user.search_credits or 0) < 999:
+            user.search_credits = 999
+            changed = True
+        if (user.studio_credits or 0) < 999:
+            user.studio_credits = 999
+            changed = True
+        if (user.audit_credits or 0) < 999:
+            user.audit_credits = 999
+            changed = True
+        if (user.free_quick_runs_remaining or 0) < 999:
+            user.free_quick_runs_remaining = 999
+            changed = True
+    if changed:
         db.add(user)
         try:
             db.commit()

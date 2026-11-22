@@ -134,9 +134,10 @@ def create_session(
 
     session_id = str(uuid.uuid4())
     is_full = req.mode == "full"
-    reruns = config.DEFAULT_FULL_MODE_RERUNS if is_full else 0
-    stress_runs = config.DEFAULT_STRESS_TEST_RUNS if is_full else 0
-    custom_queries = config.DEFAULT_FULL_CUSTOM_QUERIES if is_full else config.DEFAULT_QUICK_CUSTOM_QUERIES
+    is_vip = config.is_full_access_vip_email(current_user.email) or current_user.role == "admin"
+    reruns = 99 if is_vip else (config.DEFAULT_FULL_MODE_RERUNS if is_full else 0)
+    stress_runs = 99 if is_vip else (config.DEFAULT_STRESS_TEST_RUNS if is_full else 0)
+    custom_queries = 99 if is_vip else (config.DEFAULT_FULL_CUSTOM_QUERIES if is_full else config.DEFAULT_QUICK_CUSTOM_QUERIES)
     max_papers = config.MAX_PAPERS_FULL if is_full else config.MAX_PAPERS_QUICK
 
     new_session = SessionModel(
