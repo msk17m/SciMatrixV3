@@ -282,6 +282,19 @@ def serialize_session_results(session_obj: SessionModel) -> Dict[str, Any]:
     for p in session_obj.papers:
         m = json.loads(p.matrix_json) if p.matrix_json else None
         if m:
+            needs_reverify = any(
+                isinstance(m.get(gf), str)
+                or (isinstance(m.get(gf), dict) and not m[gf].get("verbatim_quote"))
+                for gf in GROUNDED_FIELDS
+                if m.get(gf) is not None
+            )
+            if needs_reverify and p.page_texts_json:
+                try:
+                    pt = json.loads(p.page_texts_json) or {}
+                    if pt:
+                        m = verify_and_filter_matrix(m, pt, mode=session_obj.mode or "full")
+                except Exception:
+                    pass
             matrices.append(m)
         total_pages_kept += p.pages_kept or 0
         total_pages_trimmed += p.pages_trimmed or 0
