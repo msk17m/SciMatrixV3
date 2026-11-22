@@ -143,7 +143,9 @@ function submitPayUHostedCheckoutForm(actionUrl, fields) {
 export default function BillingModal({ user, returnTxnid = "", onClose, onUserUpdated, onOpenAdmin }) {
   const isAdmin =
     user?.role === "admin" ||
-    ["saqibkhan17may@gmail.com", "aazib12j@gmail.com"].includes((user?.email || "").toLowerCase().trim());
+    ["saqibkhan17may@gmail.com", "aazib12j@gmail.com", "mdsqkhan@gmail.com"].includes(
+      (user?.email || "").toLowerCase().trim()
+    );
 
   const [billingTab, setBillingTab] = useState("bundles"); // "bundles" | "modular" | "history"
   const [plansData, setPlansData] = useState(null);

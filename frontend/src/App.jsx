@@ -53,7 +53,9 @@ export default function App() {
 
   const isAdmin =
     user?.role === "admin" ||
-    ["saqibkhan17may@gmail.com", "aazib12j@gmail.com"].includes((user?.email || "").toLowerCase().trim());
+    ["saqibkhan17may@gmail.com", "aazib12j@gmail.com", "mdsqkhan@gmail.com"].includes(
+      (user?.email || "").toLowerCase().trim()
+    );
 
   const [schemaColumns, setSchemaColumns] = useState(DEFAULT_MATRIX_COLUMNS);
 
@@ -146,7 +148,9 @@ export default function App() {
     if (!u) return "full";
     const isAdm =
       u.role === "admin" ||
-      ["saqibkhan17may@gmail.com", "aazib12j@gmail.com"].includes((u.email || "").toLowerCase().trim());
+      ["saqibkhan17may@gmail.com", "aazib12j@gmail.com", "mdsqkhan@gmail.com"].includes(
+        (u.email || "").toLowerCase().trim()
+      );
     const hasFull =
       isAdm ||
       (u.full_review_credits || 0) > 0 ||

@@ -4,7 +4,9 @@ import { apiRequest, setAccessToken } from "../api";
 export default function AccountModal({ user, onClose, onUserUpdated, onAccountDeleted, onOpenAdmin }) {
   const isAdmin =
     user?.role === "admin" ||
-    ["saqibkhan17may@gmail.com", "aazib12j@gmail.com"].includes((user?.email || "").toLowerCase().trim());
+    ["saqibkhan17may@gmail.com", "aazib12j@gmail.com", "mdsqkhan@gmail.com"].includes(
+      (user?.email || "").toLowerCase().trim()
+    );
 
   const [fullName, setFullName] = useState(user?.full_name || "");
   const [phone, setPhone] = useState(user?.phone || "");

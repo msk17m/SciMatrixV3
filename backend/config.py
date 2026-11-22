@@ -118,10 +118,18 @@ GOOGLE_CLIENT_ID: str = (
     or ("" if APP_ENV == "test" else _DEFAULT_GOOGLE_CLIENT_ID)
 ).strip()
 # Admin & VIP Grants
-_DEFAULT_ADMIN_EMAILS = "saqibkhan17may@gmail.com,aazib12j@gmail.com"
-_raw_admin_emails = os.getenv("ADMIN_BOOTSTRAP_EMAIL", "") or _DEFAULT_ADMIN_EMAILS
+_DEFAULT_ADMIN_EMAILS = "saqibkhan17may@gmail.com,aazib12j@gmail.com,mdsqkhan@gmail.com"
+_env_admin_emails = os.getenv("ADMIN_BOOTSTRAP_EMAIL", "").strip()
+if APP_ENV == "test" and _env_admin_emails:
+    _raw_admin_emails = _env_admin_emails
+else:
+    _raw_admin_emails = f"{_env_admin_emails},{_DEFAULT_ADMIN_EMAILS}" if _env_admin_emails else _DEFAULT_ADMIN_EMAILS
 ADMIN_BOOTSTRAP_EMAILS = {e.strip().lower() for e in _raw_admin_emails.split(",") if e.strip()}
-ADMIN_BOOTSTRAP_EMAIL: str = next(iter(ADMIN_BOOTSTRAP_EMAILS), "")
+ADMIN_BOOTSTRAP_EMAIL: str = (
+    _env_admin_emails.split(",")[0].strip().lower()
+    if _env_admin_emails
+    else next(iter(ADMIN_BOOTSTRAP_EMAILS), "")
+)
 
 
 def is_admin_bootstrap_email(email: str | None) -> bool:
@@ -131,8 +139,9 @@ def is_admin_bootstrap_email(email: str | None) -> bool:
     return email.strip().lower() in ADMIN_BOOTSTRAP_EMAILS
 
 
-_DEFAULT_VIP_EMAILS = "saqibkhan17may@gmail.com,aazib12j@gmail.com,b-0295@kmclu.ac.in"
-_raw_vip_emails = os.getenv("COMPLIMENTARY_VIP_EMAILS", "") or _DEFAULT_VIP_EMAILS
+_DEFAULT_VIP_EMAILS = "saqibkhan17may@gmail.com,aazib12j@gmail.com,mdsqkhan@gmail.com,b-0295@kmclu.ac.in"
+_env_vip_emails = os.getenv("COMPLIMENTARY_VIP_EMAILS", "").strip()
+_raw_vip_emails = f"{_env_vip_emails},{_DEFAULT_VIP_EMAILS}" if _env_vip_emails else _DEFAULT_VIP_EMAILS
 COMPLIMENTARY_VIP_EMAILS = {e.strip().lower() for e in _raw_vip_emails.split(",") if e.strip()}
 
 # Supabase Integration
