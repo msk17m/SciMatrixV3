@@ -1,0 +1,70 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sm_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-scimatrix}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-sm_user} -d $${POSTGRES_DB:-scimatrix}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      APP_NAME: ${APP_NAME:-SciMatrix}
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:8000}
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-sm_user}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-scimatrix}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set a 32+ char JWT_SECRET_KEY in .env}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
+      RAZORPAY_PRO_PLAN_ID: ${RAZORPAY_PRO_PLAN_ID:-}
+      PAYU_ENV: ${PAYU_ENV:-production}
+      PAYU_MERCHANT_KEY: ${PAYU_MERCHANT_KEY:-}
+      PAYU_MERCHANT_SALT: ${PAYU_MERCHANT_SALT:-}
+      PAYU_WEBHOOK_SECRET: ${PAYU_WEBHOOK_SECRET:-}
+      PAYU_SI_MODE: ${PAYU_SI_MODE:-1}
+      PAYU_ENFORCE_UPI_AUTOPAY: ${PAYU_ENFORCE_UPI_AUTOPAY:-true}
+      PAYU_MANDATE_VALIDITY_YEARS: ${PAYU_MANDATE_VALIDITY_YEARS:-3}
+      SUBSCRIPTION_GRACE_DAYS: ${SUBSCRIPTION_GRACE_DAYS:-3}
+      SUBSCRIPTION_MAX_RETRIES: ${SUBSCRIPTION_MAX_RETRIES:-2}
+      SUBSCRIPTION_RETRY_INTERVAL_HOURS: ${SUBSCRIPTION_RETRY_INTERVAL_HOURS:-24}
+      MERCHANT_LEGAL_NAME: ${MERCHANT_LEGAL_NAME:-SciMatrix}
+      MERCHANT_GSTIN: ${MERCHANT_GSTIN:-}
+      MERCHANT_STATE_CODE: ${MERCHANT_STATE_CODE:-27}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
+      S3_REGION: ${S3_REGION:-auto}
+      S3_BUCKET: ${S3_BUCKET:-scimatrix-files}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:-noreply@scimatrix.in}
+      ADMIN_BOOTSTRAP_EMAIL: ${ADMIN_BOOTSTRAP_EMAIL:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:8000}
+    volumes:
+      - appdata:/app/data
+
+volumes:
+  pgdata:
+  appdata:
+
