@@ -649,6 +649,40 @@ class DeterministicTestAIProvider(BaseAIProvider):
             "reason": "Verified valid student ID card." if is_valid else "Uploaded ID card could not be validated.",
         }, AIUsageMetrics("test-flash-lite", "student_id_verify", 1100, 90, 0.00015, 16)
 
+    async def allocate_papers_into_sections(
+        self,
+        overarching_topic: str,
+        papers_catalog: List[Dict[str, Any]],
+        target_sections: Optional[int] = None,
+        user_section_hints: Optional[List[str]] = None,
+        max_papers_per_section: int = 20,
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        if self.fail_all:
+            raise AIProviderError("Simulated section allocation failure")
+        from backend.services.gemini_service import GeminiAIProvider
+
+        cap = max(2, min(int(max_papers_per_section or 20), 50))
+        n = len(papers_catalog)
+        k = target_sections if (target_sections and target_sections >= 1) else max(2, min(8, (n + cap - 1) // cap))
+        hints = [h.strip() for h in (user_section_hints or []) if str(h).strip()]
+        raw_sections = []
+        for si in range(k):
+            title = hints[si] if si < len(hints) else f"{overarching_topic[:32]} — Section {si + 1}"
+            member_idxs = [i for i in range(n) if i % k == si]
+            raw_sections.append({
+                "subtopic_title": title,
+                "section_order": si + 1,
+                "scope_summary": f"Covers thematic focus for {title}.",
+                "rationale": f"Grouped {len(member_idxs)} relevant studies.",
+                "core_paper_indices": member_idxs[:cap],
+                "supporting_paper_indices": member_idxs[cap:],
+                "search_queries": [f"{overarching_topic} {title}"],
+            })
+        validated = GeminiAIProvider._validate_and_cap_section_allocation(
+            raw_sections, papers_catalog, overarching_topic, max_papers_per_section=cap
+        )
+        return validated, AIUsageMetrics("test-flash-lite", "section_allocate", 1400, 420, 0.00031, 25)
+
 
 def build_academic_pdf_bytes(
     title: str = "Adaptive Clinical Graph Networks",

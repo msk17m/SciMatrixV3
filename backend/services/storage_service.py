@@ -14,9 +14,34 @@ import httpx
 from sqlalchemy.orm import Session
 
 from backend import config
-from backend.models import SessionModel, utcnow
+from backend.models import PaperModel, SessionModel, utcnow
 
 logger = logging.getLogger("scimatrix.storage")
+
+
+def visual_cache_prefix(file_sha256: str) -> str:
+    return f"visual_cache/{file_sha256}"
+
+
+def delete_visual_cache_for_paper(
+    storage: "StorageBackend",
+    file_sha256: Optional[str],
+    visual_assets_json: Optional[str] = None,
+) -> None:
+    """Deletes any cached visual renders associated with a shredded/expired PDF."""
+    if not file_sha256:
+        return
+    if visual_assets_json:
+        try:
+            import json
+            assets = json.loads(visual_assets_json) or []
+            for a in assets:
+                aid = a.get("asset_id")
+                if aid:
+                    storage.delete(f"{visual_cache_prefix(file_sha256)}/{aid}_crop.png")
+                    storage.delete(f"{visual_cache_prefix(file_sha256)}/{aid}_full.png")
+        except Exception:
+            pass
 
 
 class StorageBackend:
@@ -243,7 +268,21 @@ def purge_expired_session_pdfs(db: Session, storage: Optional[StorageBackend] = 
     for sess in expired_sessions:
         for paper in sess.papers:
             if paper.storage_key:
-                store.delete(paper.storage_key)
+                # Only delete shared library key if no other active PaperModel references it
+                shared_lib = paper.storage_key.startswith("library/")
+                other_ref = (
+                    db.query(PaperModel)
+                    .filter(
+                        PaperModel.storage_key == paper.storage_key,
+                        PaperModel.id != paper.id,
+                    )
+                    .first()
+                    if shared_lib
+                    else None
+                )
+                if not other_ref:
+                    store.delete(paper.storage_key)
+                    delete_visual_cache_for_paper(store, paper.file_sha256, paper.visual_assets_json)
                 paper.storage_key = None
                 purged_files += 1
         sess.pdfs_purged = True
@@ -258,7 +297,7 @@ def shred_session_pdfs_now(
     session_obj: SessionModel,
     storage: Optional[StorageBackend] = None,
 ) -> int:
-    """Immediately shreds raw PDF binaries for a session while preserving matrices and page texts."""
+    """Immediately shreds raw PDF binaries and cached visual renders for a session while preserving matrices and page texts."""
     store = storage or get_storage()
     shredded = 0
     for paper in session_obj.papers:
@@ -266,6 +305,7 @@ def shred_session_pdfs_now(
             store.delete(paper.storage_key)
             paper.storage_key = None
             shredded += 1
+        delete_visual_cache_for_paper(store, paper.file_sha256, paper.visual_assets_json)
     session_obj.pdfs_purged = True
     db.commit()
     return shredded

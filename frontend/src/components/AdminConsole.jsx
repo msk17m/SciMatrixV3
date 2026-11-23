@@ -1,8 +1,40 @@
 import React, { useEffect, useState } from "react";
-import { apiRequest } from "../api";
+import {
+  apiRequest,
+  fetchAdminConfig,
+  resetAdminConfig,
+  updateAdminFeaturesConfig,
+  updateAdminPackageConfig,
+} from "../api";
 
-export default function AdminConsole({ onClose }) {
-  const [activeTab, setActiveTab] = useState("analytics"); // "analytics" | "users" | "audits" | "maintenance"
+const FLAG_META = [
+  { key: "visual_figures_tables_enabled", label: "Column 7 & 12 PDF Figures, Plots & Tables Viewer" },
+  { key: "multisection_intake_enabled", label: "One-Input Multi-Section Report / Thesis Intake & AI Allocator" },
+  { key: "batch_matrix_queue_enabled", label: "Bounded Batch Multi-Section Matrix Runner" },
+  { key: "semantic_search_enabled", label: "250M+ Federated AI Semantic Paper Search" },
+  { key: "custom_fact_columns_enabled", label: "On-Demand Grounded Custom Fact Columns (Col 21+)" },
+  { key: "manuscript_studio_enabled", label: "Manuscript & In-Line Citations Studio" },
+  { key: "reviewer_audit_enabled", label: "Reviewer #2 Claim-Citation Integrity Auditor" },
+  { key: "student_discount_enabled", label: "Student ID & Academic Email Discount" },
+  { key: "abstract_fallback_default", label: "Default Enable Abstract-Only Fallback for Paywalled Refs" },
+  { key: "legacy_v1_packs_enabled", label: "Show Legacy ₹19 / ₹99 Packs in Billing" },
+  { key: "maintenance_mode", label: "Maintenance Mode Banner (Advisory)" },
+];
+
+const QUOTA_META = [
+  { key: "max_papers_full", label: "Max Papers / Full Matrix Section", min: 2, max: 50 },
+  { key: "max_papers_quick", label: "Max Papers / Quick Review", min: 2, max: 10 },
+  { key: "max_sections_per_project", label: "Max Sections / Thesis Project", min: 1, max: 30 },
+  { key: "free_ai_allocations_per_project", label: "Free AI Section Allocations / Project", min: 0, max: 20 },
+  { key: "reallocation_studio_credit_cost", label: "Re-Allocation Cost (Studio Credits)", min: 0, max: 20 },
+  { key: "default_full_custom_queries", label: "Default Custom Queries (Full)", min: 0, max: 50 },
+  { key: "default_quick_custom_queries", label: "Default Custom Queries (Quick)", min: 0, max: 20 },
+  { key: "free_daily_search_credits", label: "Daily Free Search Credits", min: 0, max: 500 },
+  { key: "pdf_retention_days", label: "Raw PDF Auto-Purge Window (Days)", min: 1, max: 365 },
+];
+
+export default function AdminConsole({ onClose, onConfigUpdated }) {
+  const [activeTab, setActiveTab] = useState("analytics"); // "analytics" | "pricing" | "features" | "users" | "audits" | "maintenance"
   const [overview, setOverview] = useState(null);
   const [usersList, setUsersList] = useState([]);
   const [totalUsersCount, setTotalUsersCount] = useState(0);
@@ -11,15 +43,29 @@ export default function AdminConsole({ onClose }) {
   const [error, setError] = useState("");
   const [msg, setMsg] = useState("");
 
+  // Dynamic Platform Pricing, Features & Quotas Config
+  const [adminConfig, setAdminConfig] = useState(null);
+  const [configLoading, setConfigLoading] = useState(false);
+  const [pkgDrafts, setPkgDrafts] = useState({});
+  const [savingPkgCode, setSavingPkgCode] = useState("");
+  const [flagsDraft, setFlagsDraft] = useState({});
+  const [quotasDraft, setQuotasDraft] = useState({});
+  const [studentDiscountDraft, setStudentDiscountDraft] = useState(30);
+  const [bannerDraft, setBannerDraft] = useState("");
+  const [savingFeatures, setSavingFeatures] = useState(false);
+
   // Search & Filter
   const [searchQuery, setSearchQuery] = useState("");
   const [roleFilter, setRoleFilter] = useState("all");
 
-  // Support Credit Adjustment
+  // Support Credit Adjustment (All 5 Wallet Counters)
   const [grantUserId, setGrantUserId] = useState("");
   const [grantUserEmail, setGrantUserEmail] = useState("");
   const [fullDelta, setFullDelta] = useState(1);
   const [quickDelta, setQuickDelta] = useState(0);
+  const [searchDelta, setSearchDelta] = useState(0);
+  const [studioDelta, setStudioDelta] = useState(0);
+  const [auditDelta, setAuditDelta] = useState(0);
   const [reason, setReason] = useState("");
   const [submittingCredits, setSubmittingCredits] = useState(false);
 
@@ -27,6 +73,51 @@ export default function AdminConsole({ onClose }) {
   const [testEmailAddr, setTestEmailAddr] = useState("saqibkhan17may@gmail.com");
   const [testingEmail, setTestingEmail] = useState(false);
   const [testEmailResult, setTestEmailResult] = useState(null);
+
+  const syncConfigDrafts = (cfg) => {
+    setAdminConfig(cfg);
+    const allPkgs = [
+      ...(cfg?.bundle_packages || []),
+      ...(cfg?.modular_packages || []),
+      ...(cfg?.legacy_packages || []),
+    ];
+    const drafts = {};
+    allPkgs.forEach((p) => {
+      drafts[p.code] = {
+        enabled: p.enabled !== false,
+        name: p.name || "",
+        badge: p.badge || "",
+        description: p.description || "",
+        amount_inr: p.amount_inr ?? 0,
+        regular_inr: p.regular_inr ?? 0,
+        student_amount_inr: p.student_amount_inr ?? "",
+        credits: p.credits ?? 0,
+        monthly_quota: p.monthly_quota ?? 0,
+        search_credits: p.search_credits ?? 0,
+        studio_credits: p.studio_credits ?? 0,
+        audit_credits: p.audit_credits ?? 0,
+        studio_pass_days: p.studio_pass_days ?? 0,
+        custom_queries_per_session: p.custom_queries_per_session ?? 0,
+      };
+    });
+    setPkgDrafts(drafts);
+    setFlagsDraft(cfg?.feature_flags || {});
+    setQuotasDraft(cfg?.quota_limits || {});
+    setStudentDiscountDraft(cfg?.student_discount_percent ?? 30);
+    setBannerDraft(cfg?.announcement_banner || "");
+  };
+
+  const loadConfig = async () => {
+    setConfigLoading(true);
+    try {
+      const cfg = await fetchAdminConfig();
+      syncConfigDrafts(cfg);
+    } catch (err) {
+      setError(err.message || "Failed to load dynamic platform config.");
+    } finally {
+      setConfigLoading(false);
+    }
+  };
 
   const loadOverview = async () => {
     setLoading(true);
@@ -70,8 +161,87 @@ export default function AdminConsole({ onClose }) {
   useEffect(() => {
     if (activeTab === "users") {
       loadUsers();
+    } else if ((activeTab === "pricing" || activeTab === "features") && !adminConfig) {
+      loadConfig();
     }
   }, [activeTab, roleFilter]);
+
+  const handleSavePackage = async (pkgCode) => {
+    const draft = pkgDrafts[pkgCode];
+    if (!draft || savingPkgCode) return;
+    setError("");
+    setMsg("");
+    setSavingPkgCode(pkgCode);
+    try {
+      const payload = {
+        enabled: Boolean(draft.enabled),
+        name: draft.name,
+        badge: draft.badge,
+        description: draft.description,
+        amount_inr: Number(draft.amount_inr || 0),
+        regular_inr: Number(draft.regular_inr || 0),
+        credits: Number(draft.credits || 0),
+        monthly_quota: Number(draft.monthly_quota || 0),
+        search_credits: Number(draft.search_credits || 0),
+        studio_credits: Number(draft.studio_credits || 0),
+        audit_credits: Number(draft.audit_credits || 0),
+        studio_pass_days: Number(draft.studio_pass_days || 0),
+        custom_queries_per_session: Number(draft.custom_queries_per_session || 0),
+      };
+      if (draft.student_amount_inr !== "" && draft.student_amount_inr !== null && draft.student_amount_inr !== undefined) {
+        payload.student_amount_inr = Number(draft.student_amount_inr);
+      }
+      await updateAdminPackageConfig(pkgCode, payload);
+      await loadConfig();
+      if (onConfigUpdated) onConfigUpdated();
+      setMsg(`Saved live pricing & entitlements for "${draft.name || pkgCode}". Checkout and Pricing views updated immediately.`);
+    } catch (err) {
+      setError(err.message || `Failed to save ${pkgCode}.`);
+    } finally {
+      setSavingPkgCode("");
+    }
+  };
+
+  const handleSaveFeaturesAndLimits = async (e) => {
+    e.preventDefault();
+    if (savingFeatures) return;
+    setError("");
+    setMsg("");
+    setSavingFeatures(true);
+    try {
+      const cleanedQuotas = {};
+      Object.entries(quotasDraft).forEach(([k, v]) => {
+        if (v !== "" && v !== null && v !== undefined) cleanedQuotas[k] = Number(v);
+      });
+      const updated = await updateAdminFeaturesConfig({
+        feature_flags: flagsDraft,
+        quota_limits: cleanedQuotas,
+        student_discount_percent: Number(studentDiscountDraft),
+        announcement_banner: bannerDraft,
+      });
+      syncConfigDrafts(updated);
+      if (onConfigUpdated) onConfigUpdated();
+      setMsg("Saved global feature flags, quotas, student discount %, and announcement banner.");
+    } catch (err) {
+      setError(err.message || "Failed to save feature flags & quotas.");
+    } finally {
+      setSavingFeatures(false);
+    }
+  };
+
+  const handleResetAllConfig = async () => {
+    if (!window.confirm("Reset all admin pricing, feature flag, and quota overrides back to factory defaults?")) return;
+    setError("");
+    setMsg("");
+    try {
+      const resetCfg = await resetAdminConfig();
+      syncConfigDrafts(resetCfg);
+      if (onConfigUpdated) onConfigUpdated();
+      setMsg("All dynamic pricing, features, and quotas restored to factory defaults.");
+    } catch (err) {
+      setError(err.message || "Failed to reset config.");
+    }
+  };
 
   const handleSearchSubmit = (e) => {
     e.preventDefault();
@@ -145,8 +315,11 @@ export default function AdminConsole({ onClose }) {
       await apiRequest(`/api/admin/users/${encodeURIComponent(grantUserId.trim())}/credits`, {
         method: "POST",
         body: JSON.stringify({
-          full_credits_delta: Number(fullDelta),
-          quick_runs_delta: Number(quickDelta),
+          full_credits_delta: Number(fullDelta || 0),
+          quick_runs_delta: Number(quickDelta || 0),
+          search_credits_delta: Number(searchDelta || 0),
+          studio_credits_delta: Number(studioDelta || 0),
+          audit_credits_delta: Number(auditDelta || 0),
           reason: reason.trim() || "Audited support adjustment",
         }),
       });
@@ -271,6 +444,7 @@ export default function AdminConsole({ onClose }) {
             borderBottom: "1px solid var(--border-light)",
             padding: "10px 0 0",
             marginBottom: "14px",
+            flexWrap: "wrap",
           }}
         >
           <button
@@ -284,6 +458,30 @@ export default function AdminConsole({ onClose }) {
             onClick={() => setActiveTab("analytics")}
           >
             📊 Platform Analytics
+          </button>
+          <button
+            type="button"
+            className={`pill-badge interactive ${activeTab === "pricing" ? "active" : ""}`}
+            style={{
+              padding: "6px 14px",
+              borderRadius: "6px 6px 0 0",
+              borderBottom: activeTab === "pricing" ? "2px solid var(--primary-accent)" : "none",
+            }}
+            onClick={() => setActiveTab("pricing")}
+          >
+            💳 Pricing &amp; Plans
+          </button>
+          <button
+            type="button"
+            className={`pill-badge interactive ${activeTab === "features" ? "active" : ""}`}
+            style={{
+              padding: "6px 14px",
+              borderRadius: "6px 6px 0 0",
+              borderBottom: activeTab === "features" ? "2px solid var(--primary-accent)" : "none",
+            }}
+            onClick={() => setActiveTab("features")}
+          >
+            🎛️ Features &amp; Limits
           </button>
           <button
             type="button"
@@ -461,6 +659,306 @@ export default function AdminConsole({ onClose }) {
                     </div>
                   </div>
                 </div>
+              )}
+
+              {/* TAB 1B: DYNAMIC PRICING & PLANS */}
+              {activeTab === "pricing" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
+                  <div className="info-card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
+                    <div>
+                      <h4 style={{ margin: 0, fontSize: "0.94rem" }}>Live Server-Authoritative Pricing &amp; Package Catalog</h4>
+                      <p style={{ margin: "4px 0 0", fontSize: "0.77rem", color: "var(--text-muted)" }}>
+                        Changes take effect immediately in LandingView, BillingModal, and PayU/Razorpay checkout orders. Unit margin benchmark: Cold 20p = ₹5.45 · Warm 40% cache = ₹3.66 · PayU fee = 2.3%.
+                      </p>
+                    </div>
+                    <button type="button" className="btn-secondary" style={{ color: "var(--danger)" }} onClick={handleResetAllConfig}>
+                      Reset Factory Defaults
+                    </button>
+                  </div>
+
+                  {configLoading && !adminConfig ? (
+                    <div style={{ textAlign: "center", padding: "30px", color: "var(--text-muted)" }}>
+                      Loading dynamic pricing catalog...
+                    </div>
+                  ) : (
+                    ["bundle_packages", "modular_packages", "legacy_packages"].map((groupKey) => {
+                      const groupList = adminConfig?.[groupKey] || [];
+                      if (!groupList.length) return null;
+                      const groupTitle =
+                        groupKey === "bundle_packages"
+                          ? "All-In-One Bundles (Multi-Section & Subscriptions)"
+                          : groupKey === "modular_packages"
+                          ? "À La Carte Modular Passes"
+                          : "Legacy & Trial SKUs";
+                      return (
+                        <div key={groupKey} style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                          <h4 style={{ margin: "4px 0 0", fontSize: "0.88rem", color: "var(--text-secondary)" }}>
+                            {groupTitle}
+                          </h4>
+                          <div className="admin-pkg-grid">
+                            {groupList.map((pkg) => {
+                              const d = pkgDrafts[pkg.code] || {};
+                              const sectionsCount = Math.max(Number(d.credits || 0), Number(d.monthly_quota || 0));
+                              const netRev = Number(d.amount_inr || 0) * 0.977;
+                              const coldCost = sectionsCount * 5.45 + Number(d.audit_credits || 0) * 0.35;
+                              const warmCost = sectionsCount * 3.66 + Number(d.audit_credits || 0) * 0.25;
+                              const coldMarginPct = netRev > 0 ? Math.round(((netRev - coldCost) / netRev) * 100) : null;
+                              const warmMarginPct = netRev > 0 ? Math.round(((netRev - warmCost) / netRev) * 100) : null;
+
+                              const updateField = (field, val) =>
+                                setPkgDrafts((prev) => ({
+                                  ...prev,
+                                  [pkg.code]: { ...prev[pkg.code], [field]: val },
+                                }));
+
+                              return (
+                                <div key={pkg.code} className="admin-pkg-card">
+                                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+                                    <div>
+                                      <code style={{ fontSize: "0.72rem", color: "var(--primary)", fontWeight: 700 }}>{pkg.code}</code>
+                                      {coldMarginPct !== null && (
+                                        <span className={`margin-pill ${coldMarginPct < 55 ? "warn" : "ok"}`} style={{ marginLeft: "8px" }}>
+                                          Margin: {coldMarginPct}% cold / {warmMarginPct}% warm
+                                        </span>
+                                      )}
+                                    </div>
+                                    <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "0.75rem", fontWeight: 600, cursor: "pointer" }}>
+                                      <input
+                                        type="checkbox"
+                                        checked={Boolean(d.enabled)}
+                                        onChange={(e) => updateField("enabled", e.target.checked)}
+                                      />
+                                      <span>{d.enabled ? "Enabled" : "Disabled"}</span>
+                                    </label>
+                                  </div>
+
+                                  <div className="input-row-grid">
+                                    <div>
+                                      <label className="field-label">Plan Name</label>
+                                      <input
+                                        type="text"
+                                        className="input-field"
+                                        value={d.name || ""}
+                                        onChange={(e) => updateField("name", e.target.value)}
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="field-label">Badge</label>
+                                      <input
+                                        type="text"
+                                        className="input-field"
+                                        value={d.badge || ""}
+                                        onChange={(e) => updateField("badge", e.target.value)}
+                                      />
+                                    </div>
+                                  </div>
+
+                                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "8px" }}>
+                                    <div>
+                                      <label className="field-label">Price (₹ INR)</label>
+                                      <input
+                                        type="number"
+                                        className="input-field"
+                                        value={d.amount_inr ?? 0}
+                                        onChange={(e) => updateField("amount_inr", e.target.value)}
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="field-label">Strike Price (₹)</label>
+                                      <input
+                                        type="number"
+                                        className="input-field"
+                                        value={d.regular_inr ?? 0}
+                                        onChange={(e) => updateField("regular_inr", e.target.value)}
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="field-label">Student Price (₹)</label>
+                                      <input
+                                        type="number"
+                                        className="input-field"
+                                        placeholder="Auto"
+                                        value={d.student_amount_inr ?? ""}
+                                        onChange={(e) => updateField("student_amount_inr", e.target.value)}
+                                      />
+                                    </div>
+                                  </div>
+
+                                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "6px" }}>
+                                    <div>
+                                      <label className="field-label">Matrix Credits</label>
+                                      <input
+                                        type="number"
+                                        className="input-field"
+                                        value={d.credits ?? 0}
+                                        onChange={(e) => updateField("credits", e.target.value)}
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="field-label">Sub Quota</label>
+                                      <input
+                                        type="number"
+                                        className="input-field"
+                                        value={d.monthly_quota ?? 0}
+                                        onChange={(e) => updateField("monthly_quota", e.target.value)}
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="field-label">Search Cr.</label>
+                                      <input
+                                        type="number"
+                                        className="input-field"
+                                        value={d.search_credits ?? 0}
+                                        onChange={(e) => updateField("search_credits", e.target.value)}
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="field-label">Studio Cr.</label>
+                                      <input
+                                        type="number"
+                                        className="input-field"
+                                        value={d.studio_credits ?? 0}
+                                        onChange={(e) => updateField("studio_credits", e.target.value)}
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="field-label">Audit Cr.</label>
+                                      <input
+                                        type="number"
+                                        className="input-field"
+                                        value={d.audit_credits ?? 0}
+                                        onChange={(e) => updateField("audit_credits", e.target.value)}
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="field-label">Studio Days</label>
+                                      <input
+                                        type="number"
+                                        className="input-field"
+                                        value={d.studio_pass_days ?? 0}
+                                        onChange={(e) => updateField("studio_pass_days", e.target.value)}
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="field-label">Custom Q/Sess</label>
+                                      <input
+                                        type="number"
+                                        className="input-field"
+                                        value={d.custom_queries_per_session ?? 0}
+                                        onChange={(e) => updateField("custom_queries_per_session", e.target.value)}
+                                      />
+                                    </div>
+                                    <div style={{ display: "flex", alignItems: "flex-end" }}>
+                                      <button
+                                        type="button"
+                                        className="btn-primary"
+                                        style={{ padding: "8px 10px", fontSize: "0.75rem" }}
+                                        disabled={savingPkgCode === pkg.code}
+                                        onClick={() => handleSavePackage(pkg.code)}
+                                      >
+                                        {savingPkgCode === pkg.code ? "Saving..." : "Save SKU"}
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  <div>
+                                    <label className="field-label">Card Description</label>
+                                    <input
+                                      type="text"
+                                      className="input-field"
+                                      value={d.description || ""}
+                                      onChange={(e) => updateField("description", e.target.value)}
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+
+              {/* TAB 1C: FEATURE FLAGS, QUOTAS & ANNOUNCEMENT */}
+              {activeTab === "features" && (
+                <form className="info-card form-stack" onSubmit={handleSaveFeaturesAndLimits}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+                    <div>
+                      <h4 style={{ margin: 0, fontSize: "0.95rem" }}>Live Feature Flags, Quotas &amp; Platform Controls</h4>
+                      <p style={{ margin: "3px 0 0", fontSize: "0.77rem", color: "var(--text-muted)" }}>
+                        Toggle v3 modules globally, configure Student Discount %, adjust paper/section limits, or publish an announcement banner.
+                      </p>
+                    </div>
+                    <button type="button" className="btn-secondary" style={{ color: "var(--danger)" }} onClick={handleResetAllConfig}>
+                      Reset Defaults
+                    </button>
+                  </div>
+
+                  <div>
+                    <label className="field-label" htmlFor="admin-banner-input">Global Top Announcement Banner (optional — leave blank to hide)</label>
+                    <input
+                      id="admin-banner-input"
+                      type="text"
+                      className="input-field"
+                      placeholder="e.g., New: Click Column 7 & 12 figure icons to inspect extracted PDF charts and tables!"
+                      value={bannerDraft}
+                      onChange={(e) => setBannerDraft(e.target.value)}
+                      maxLength={500}
+                    />
+                  </div>
+
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: "10px" }}>
+                    {FLAG_META.map((fm) => (
+                      <label key={fm.key} className="admin-toggle-row">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(flagsDraft[fm.key])}
+                          onChange={(e) =>
+                            setFlagsDraft((prev) => ({ ...prev, [fm.key]: e.target.checked }))
+                          }
+                        />
+                        <span>{fm.label}</span>
+                      </label>
+                    ))}
+                  </div>
+
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: "10px", marginTop: "6px" }}>
+                    <div>
+                      <label className="field-label">Global Student Discount (%)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={90}
+                        className="input-field"
+                        value={studentDiscountDraft}
+                        onChange={(e) => setStudentDiscountDraft(e.target.value)}
+                      />
+                    </div>
+                    {QUOTA_META.map((qm) => (
+                      <div key={qm.key}>
+                        <label className="field-label">{qm.label}</label>
+                        <input
+                          type="number"
+                          min={qm.min}
+                          max={qm.max}
+                          className="input-field"
+                          value={quotasDraft[qm.key] ?? ""}
+                          onChange={(e) =>
+                            setQuotasDraft((prev) => ({ ...prev, [qm.key]: e.target.value }))
+                          }
+                        />
+                      </div>
+                    ))}
+                  </div>
+
+                  <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "8px" }}>
+                    <button type="submit" className="btn-primary" style={{ width: "auto" }} disabled={savingFeatures}>
+                      {savingFeatures ? "Saving Config..." : "Save Feature Flags & Limits"}
+                    </button>
+                  </div>
+                </form>
               )}
 
               {/* TAB 2: USER MANAGEMENT */}
@@ -674,7 +1172,7 @@ export default function AdminConsole({ onClose }) {
                         </span>
                       )}
                     </div>
-                    <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr 1fr", gap: "8px" }}>
+                    <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr 1fr 1fr 1fr 1fr", gap: "8px" }}>
                       <input
                         type="text"
                         className="input-field"
@@ -686,16 +1184,42 @@ export default function AdminConsole({ onClose }) {
                       <input
                         type="number"
                         className="input-field"
-                        placeholder="Full Credits (+/-)"
+                        placeholder="Full (+/-)"
+                        title="Full Matrix Credits (+/-)"
                         value={fullDelta}
                         onChange={(e) => setFullDelta(e.target.value)}
                       />
                       <input
                         type="number"
                         className="input-field"
-                        placeholder="Quick Runs (+/-)"
+                        placeholder="Quick (+/-)"
+                        title="Quick Runs (+/-)"
                         value={quickDelta}
                         onChange={(e) => setQuickDelta(e.target.value)}
+                      />
+                      <input
+                        type="number"
+                        className="input-field"
+                        placeholder="Search (+/-)"
+                        title="Search Credits (+/-)"
+                        value={searchDelta}
+                        onChange={(e) => setSearchDelta(e.target.value)}
+                      />
+                      <input
+                        type="number"
+                        className="input-field"
+                        placeholder="Studio (+/-)"
+                        title="Studio Credits (+/-)"
+                        value={studioDelta}
+                        onChange={(e) => setStudioDelta(e.target.value)}
+                      />
+                      <input
+                        type="number"
+                        className="input-field"
+                        placeholder="Audit (+/-)"
+                        title="Reviewer Audit Credits (+/-)"
+                        value={auditDelta}
+                        onChange={(e) => setAuditDelta(e.target.value)}
                       />
                     </div>
                     <div style={{ display: "flex", gap: "8px" }}>

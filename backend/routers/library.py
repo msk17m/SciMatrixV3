@@ -711,3 +711,92 @@ async def promote_library_paper_to_session(
         status_code=status.HTTP_400_BAD_REQUEST,
         detail="Metadata-only Tier 3 paper has no stored PDF or open-access PDF URL; upload its PDF first to promote.",
     )
+
+
+@router.post("/import-spreadsheet")
+async def import_spreadsheet_references(
+    file: UploadFile = File(...),
+    project_id: Optional[str] = Form(default=None),
+    enrich_metadata: bool = Form(default=True),
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Imports references from an Excel (.xlsx) or CSV/TSV file into `tier3_metadata` at zero AI cost."""
+    from backend.services.reference_enrichment_service import enrich_references_batch
+    from backend.services.spreadsheet_import_service import parse_excel_or_csv_references
+
+    rate_limiter.check("library_import_sheet", current_user.id, limit=20, window_seconds=60)
+    if project_id:
+        get_owned_project_or_404(db, project_id, current_user.id)
+
+    raw_bytes = await file.read()
+    if len(raw_bytes) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Spreadsheet file exceeds 15 MB.")
+
+    try:
+        parsed = parse_excel_or_csv_references(raw_bytes, file.filename or "references.xlsx")
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    entries = parsed["entries"]
+    if enrich_metadata and entries:
+        entries, enrich_stats = await enrich_references_batch(entries)
+    else:
+        enrich_stats = {"doi_batches_queried": 0, "abstracts_filled": 0, "oa_pdfs_filled": 0}
+
+    existing_rows = db.query(LibraryPaperModel).filter(LibraryPaperModel.user_id == current_user.id).all()
+    existing_keys: Set[str] = {r.cite_key for r in existing_rows if r.cite_key}
+    existing_dois: Set[str] = {r.doi.lower() for r in existing_rows if r.doi}
+    existing_titles: Set[str] = {re.sub(r"[^a-z0-9]", "", (r.title or "").lower()) for r in existing_rows}
+
+    imported: List[LibraryPaperModel] = []
+    skipped = 0
+    for entry in entries:
+        doi_clean = _clean_doi(entry.get("doi"))
+        title_clean = str(entry.get("title") or "Untitled Paper").strip()[:500]
+        title_norm = re.sub(r"[^a-z0-9]", "", title_clean.lower())
+        if (doi_clean and doi_clean in existing_dois) or (title_norm and title_norm in existing_titles):
+            skipped += 1
+            continue
+        authors = entry.get("authors") or []
+        year_val = entry.get("publication_year")
+        cand_key = entry.get("cite_key") or ""
+        if not cand_key or cand_key in existing_keys or cand_key.lower() in {k.lower() for k in existing_keys}:
+            cand_key = generate_cite_key(title_clean, authors, year_val, existing_keys=existing_keys)
+        existing_keys.add(cand_key)
+        if doi_clean:
+            existing_dois.add(doi_clean)
+        if title_norm:
+            existing_titles.add(title_norm)
+
+        lp = LibraryPaperModel(
+            id=str(uuid.uuid4()),
+            user_id=current_user.id,
+            project_id=project_id,
+            tier="tier3_metadata",
+            cite_key=cand_key[:96],
+            title=title_clean,
+            authors_json=json.dumps(authors, ensure_ascii=False) if authors else None,
+            publication_year=year_val,
+            venue=str(entry.get("venue") or "")[:300] or None,
+            doi=doi_clean,
+            arxiv_id=str(entry.get("arxiv_id") or "")[:64] or None,
+            openalex_id=str(entry.get("openalex_id") or "")[:128] or None,
+            pdf_url=str(entry.get("pdf_url") or "")[:512] or None,
+            abstract=entry.get("abstract"),
+            citation_count=entry.get("citation_count"),
+            tags_json=json.dumps(entry.get("tags") or [], ensure_ascii=False) if entry.get("tags") else None,
+        )
+        db.add(lp)
+        db.flush()
+        index_library_paper_passages(db, lp, {}, abstract=entry.get("abstract") or "")
+        imported.append(lp)
+
+    db.commit()
+    return {
+        "imported_count": len(imported),
+        "skipped_duplicates": skipped,
+        "detected_columns": parsed["detected_columns"],
+        "enrichment": enrich_stats,
+        "items": [serialize_library_paper(db, item) for item in imported],
+    }

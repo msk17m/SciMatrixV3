@@ -1,7 +1,7 @@
 """Database engine, session factory, and SQLite WAL / Foreign-Key enforcement."""
 
 from typing import Any, Dict
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
@@ -50,8 +50,37 @@ def get_db():
         db.close()
 
 
+def _ensure_incremental_columns(eng: Engine) -> None:
+    """Idempotently adds new nullable/defaulted columns on existing SQLite/PostgreSQL tables."""
+    migrations = {
+        "papers": {
+            "visual_assets_json": "TEXT",
+        },
+        "library_papers": {
+            "visual_assets_json": "TEXT",
+            "citation_count": "INTEGER",
+        },
+        "research_projects": {
+            "batch_job_json": "TEXT",
+            "ai_allocations_used": "INTEGER NOT NULL DEFAULT 0",
+        },
+    }
+    inspector = inspect(eng)
+    existing_tables = set(inspector.get_table_names())
+    with eng.begin() as conn:
+        for table_name, cols in migrations.items():
+            if table_name not in existing_tables:
+                continue
+            existing_cols = {c["name"] for c in inspector.get_columns(table_name)}
+            for col_name, col_ddl in cols.items():
+                if col_name not in existing_cols:
+                    conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl}"))
+
+
 def init_db(target_engine: Engine | None = None) -> None:
-    """Ensures all registered ORM tables exist."""
+    """Ensures all registered ORM tables and incremental columns exist."""
     from backend import models  # noqa: F401
 
-    Base.metadata.create_all(bind=target_engine or engine)
+    eng = target_engine or engine
+    Base.metadata.create_all(bind=eng)
+    _ensure_incremental_columns(eng)

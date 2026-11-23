@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from backend import config
 from backend.models import (
+    BatchPaperAssignmentOutput,
     CitationSupportBatchOutput,
     CrossSynthesis,
     CustomFactBatchOutput,
@@ -30,6 +31,7 @@ from backend.models import (
     PaperMatrix,
     StudentIdVerificationOutput,
     SubtopicBlueprintOutput,
+    ThesisSectionAllocationOutput,
 )
 from backend.services.quote_verifier import verify_and_filter_matrix, verify_grounded_claim
 
@@ -278,6 +280,16 @@ class BaseAIProvider:
     ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
         raise NotImplementedError
 
+    async def allocate_papers_into_sections(
+        self,
+        overarching_topic: str,
+        papers_catalog: List[Dict[str, Any]],
+        target_sections: Optional[int] = None,
+        user_section_hints: Optional[List[str]] = None,
+        max_papers_per_section: int = 20,
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        raise NotImplementedError
+
 
 def _coerce_and_validate_json(out_text: str, schema_cls: Type[BaseModel]) -> Any:
     """Parses LLM JSON output, normalizes common type variations, and validates against schema_cls."""
@@ -493,6 +505,14 @@ def _compact_schema_spec(schema_cls: Type[BaseModel]) -> str:
             '{"is_valid_student_id": bool, "extracted_name": str|null, "institution_name": str|null, '
             '"valid_academic_year": str|null, "confidence": float, "reason": str}'
         )
+    if schema_cls is ThesisSectionAllocationOutput:
+        return (
+            '{"overarching_topic": str, "sections": [{"subtopic_title": str, "section_order": int, '
+            '"scope_summary": str, "rationale": str, "core_paper_indices": [int], '
+            '"supporting_paper_indices": [int], "search_queries": [str]}]}'
+        )
+    if schema_cls is BatchPaperAssignmentOutput:
+        return '{"assignments": [{"paper_index": int, "section_index": int, "relevance_score": float}]}'
     return json.dumps(schema_cls.model_json_schema(), ensure_ascii=False)
 
 
@@ -1342,6 +1362,278 @@ class GeminiAIProvider(BaseAIProvider):
             raise AIConfigurationError("Multimodal Gemini API key required for Student ID card inspection.")
 
         return await _call_with_retry(_invoke)
+
+    @staticmethod
+    def _validate_and_cap_section_allocation(
+        raw_sections: List[Dict[str, Any]],
+        papers_catalog: List[Dict[str, Any]],
+        overarching_topic: str,
+        max_papers_per_section: int = 20,
+    ) -> Dict[str, Any]:
+        """Guarantees zero dropped papers and strict `<= max_papers_per_section` Core Matrix slots."""
+        cap = max(2, min(int(max_papers_per_section or 20), 50))
+        n = len(papers_catalog)
+        if not raw_sections:
+            raw_sections = [{
+                "subtopic_title": f"{overarching_topic[:60]} — Core Literature",
+                "section_order": 1,
+                "scope_summary": "General thematic corpus section.",
+                "rationale": "Fallback section when no sub-sections were returned.",
+                "core_paper_indices": list(range(min(n, cap))),
+                "supporting_paper_indices": list(range(min(n, cap), n)),
+                "search_queries": [overarching_topic],
+            }]
+
+        def _priority_key(idx: int) -> Tuple[int, int, int, int]:
+            p = papers_catalog[idx]
+            has_local = 1 if p.get("has_local_pdf") else 0
+            has_oa = 1 if p.get("has_oa_pdf") else 0
+            cites = int(p.get("citation_count") or 0)
+            return (-has_local, -has_oa, -cites, idx)
+
+        assigned_anywhere: Set[int] = set()
+        normalized_sections: List[Dict[str, Any]] = []
+
+        for s_idx, sec in enumerate(raw_sections, start=1):
+            seen_in_sec: Set[int] = set()
+            valid_core: List[int] = []
+            valid_supp: List[int] = []
+
+            for raw_i in sec.get("core_paper_indices") or []:
+                try:
+                    pi = int(raw_i)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= pi < n and pi not in seen_in_sec:
+                    seen_in_sec.add(pi)
+                    valid_core.append(pi)
+                    assigned_anywhere.add(pi)
+
+            for raw_i in sec.get("supporting_paper_indices") or []:
+                try:
+                    pi = int(raw_i)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= pi < n and pi not in seen_in_sec:
+                    seen_in_sec.add(pi)
+                    valid_supp.append(pi)
+                    assigned_anywhere.add(pi)
+
+            # Enforce strict `<= cap` Core Matrix cap by prioritizing Local PDF -> OA PDF -> Citations
+            if len(valid_core) > cap:
+                ordered = sorted(valid_core, key=_priority_key)
+                valid_core = ordered[:cap]
+                overflow = ordered[cap:]
+                valid_supp = overflow + valid_supp
+
+            # Promote top supporting fulltext items if core has open slots
+            if len(valid_core) < cap and valid_supp:
+                ordered_supp = sorted(valid_supp, key=_priority_key)
+                room = cap - len(valid_core)
+                promoted = [pi for pi in ordered_supp if papers_catalog[pi].get("has_local_pdf") or papers_catalog[pi].get("has_oa_pdf")][:room]
+                if promoted:
+                    p_set = set(promoted)
+                    valid_core.extend(promoted)
+                    valid_supp = [pi for pi in valid_supp if pi not in p_set]
+
+            normalized_sections.append({
+                "subtopic_title": str(sec.get("subtopic_title") or f"Section {s_idx}").strip()[:160],
+                "section_order": int(sec.get("section_order") or s_idx),
+                "scope_summary": str(sec.get("scope_summary") or "").strip(),
+                "rationale": str(sec.get("rationale") or "").strip(),
+                "core_paper_indices": valid_core,
+                "supporting_paper_indices": valid_supp,
+                "search_queries": [str(q).strip() for q in (sec.get("search_queries") or []) if str(q).strip()][:4],
+            })
+
+        # Assign any orphaned papers cleanly (never drop a reference)
+        unassigned = [i for i in range(n) if i not in assigned_anywhere]
+        if unassigned:
+            rr = 0
+            for pi in sorted(unassigned, key=_priority_key):
+                sec = normalized_sections[rr % len(normalized_sections)]
+                if len(sec["core_paper_indices"]) < cap:
+                    sec["core_paper_indices"].append(pi)
+                else:
+                    sec["supporting_paper_indices"].append(pi)
+                rr += 1
+
+        return {"overarching_topic": overarching_topic, "sections": normalized_sections}
+
+    async def allocate_papers_into_sections(
+        self,
+        overarching_topic: str,
+        papers_catalog: List[Dict[str, Any]],
+        target_sections: Optional[int] = None,
+        user_section_hints: Optional[List[str]] = None,
+        max_papers_per_section: int = 20,
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        if not self.is_configured():
+            raise AIConfigurationError("AI engine is not configured on the server.")
+        n = len(papers_catalog)
+        if n == 0:
+            return {"overarching_topic": overarching_topic, "sections": []}, AIUsageMetrics(
+                model_name=config.EXTRACTION_MODEL, stage="section_allocate",
+                input_tokens=0, output_tokens=0, estimated_cost_usd=0.0, latency_ms=0,
+            )
+
+        cap = max(2, min(int(max_papers_per_section or 20), 50))
+        desired_k = target_sections if (target_sections and target_sections >= 1) else max(2, min(12, (n + cap - 1) // cap))
+        desired_k = max(1, min(12, desired_k))
+        hints = [h.strip() for h in (user_section_hints or []) if str(h).strip()][:12]
+
+        compact_catalog = [
+            {
+                "idx": idx,
+                "year": p.get("publication_year"),
+                "pdf": "local" if p.get("has_local_pdf") else ("oa" if p.get("has_oa_pdf") else "none"),
+                "cites": p.get("citation_count") or 0,
+                "hint": p.get("section_hint") or None,
+                "title": str(p.get("title") or "")[:150],
+                "snippet": str(p.get("abstract") or p.get("tldr") or "")[:240],
+            }
+            for idx, p in enumerate(papers_catalog)
+        ]
+
+        # Single-call path for <= 120 papers
+        if n <= 120:
+            sys_inst = (
+                "You are a systematic literature review and thesis architect. Group ALL papers from <papers_catalog> "
+                f"into {desired_k} coherent, logical report/thesis sections. CRITICAL RULES: "
+                "1) Every paper index 0..N-1 MUST appear in at least one section. "
+                f"2) Each section's `core_paper_indices` MUST contain at most {cap} papers, prioritizing pdf='local' or 'oa' and highest relevance/citations. "
+                "3) Any additional papers for a section go into `supporting_paper_indices`."
+            )
+            prompt = (
+                f"<overarching_topic>{_escape_delimiters(overarching_topic)}</overarching_topic>\n"
+                f"<preferred_section_hints>{json.dumps(hints, ensure_ascii=False)}</preferred_section_hints>\n"
+                f"<papers_catalog>{json.dumps(compact_catalog, ensure_ascii=False)}</papers_catalog>"
+            )
+
+            def _invoke_single():
+                parsed, metrics = self._run_structured_stage(
+                    system_instruction=sys_inst,
+                    prompt_contents=prompt,
+                    groq_prompt=prompt,
+                    schema_cls=ThesisSectionAllocationOutput,
+                    stage="section_allocate",
+                    temperature=0.0,
+                )
+                return parsed.model_dump(), metrics
+
+            raw_out, metrics = await _call_with_retry(_invoke_single)
+            validated = self._validate_and_cap_section_allocation(
+                raw_out.get("sections") or [], papers_catalog, overarching_topic, max_papers_per_section=cap
+            )
+            return validated, metrics
+
+        # 2-Stage Hybrid path for 121-500+ papers: CPU TF-IDF pre-clusters -> AI Section Architect -> Batched Assignment
+        from backend.services.retrieval_index_service import cluster_papers_into_subtopics
+
+        pre_clusters = cluster_papers_into_subtopics(papers_catalog, max_bucket_size=max(20, n // desired_k))
+        cluster_digest = [
+            {"cluster": c.get("subtopic_title"), "keywords": c.get("top_keywords", []), "count": c.get("paper_count", 0)}
+            for c in pre_clusters[:16]
+        ]
+
+        bp_sys = (
+            f"Design {desired_k} coherent academic report/thesis sections covering <overarching_topic>, "
+            "<preferred_section_hints>, and <corpus_topic_clusters>. Return section titles, rationale, and search queries."
+        )
+        bp_prompt = (
+            f"<overarching_topic>{_escape_delimiters(overarching_topic)}</overarching_topic>\n"
+            f"<preferred_section_hints>{json.dumps(hints, ensure_ascii=False)}</preferred_section_hints>\n"
+            f"<corpus_topic_clusters>{json.dumps(cluster_digest, ensure_ascii=False)}</corpus_topic_clusters>"
+        )
+
+        def _invoke_arch():
+            parsed, m = self._run_structured_stage(
+                system_instruction=bp_sys,
+                prompt_contents=bp_prompt,
+                groq_prompt=bp_prompt,
+                schema_cls=SubtopicBlueprintOutput,
+                stage="section_allocate_arch",
+                temperature=0.0,
+            )
+            return parsed.model_dump(), m
+
+        arch_out, arch_metrics = await _call_with_retry(_invoke_arch)
+        sections_meta = list(arch_out.get("subtopics") or [])[:desired_k]
+        if not sections_meta:
+            sections_meta = [{"subtopic_title": f"Section {i}", "rationale": "", "search_queries": []} for i in range(1, desired_k + 1)]
+
+        sec_labels = [{"section_index": idx, "title": s.get("subtopic_title"), "rationale": s.get("rationale", "")} for idx, s in enumerate(sections_meta)]
+        sec_buckets: Dict[int, List[Tuple[float, int]]] = {idx: [] for idx in range(len(sections_meta))}
+
+        total_in = arch_metrics.input_tokens
+        total_out = arch_metrics.output_tokens
+        total_cost = arch_metrics.estimated_cost_usd
+        total_ms = arch_metrics.latency_ms
+
+        for start in range(0, n, 80):
+            batch_items = compact_catalog[start : start + 80]
+            batch_sys = (
+                "Assign EVERY paper in <papers_batch> to the best matching `section_index` from <sections_list> "
+                "with relevance_score (0.0-1.0)."
+            )
+            batch_prompt = (
+                f"<sections_list>{json.dumps(sec_labels, ensure_ascii=False)}</sections_list>\n"
+                f"<papers_batch>{json.dumps(batch_items, ensure_ascii=False)}</papers_batch>"
+            )
+
+            def _invoke_batch():
+                parsed, bm = self._run_structured_stage(
+                    system_instruction=batch_sys,
+                    prompt_contents=batch_prompt,
+                    groq_prompt=batch_prompt,
+                    schema_cls=BatchPaperAssignmentOutput,
+                    stage="section_allocate_batch",
+                    temperature=0.0,
+                )
+                return parsed.model_dump(), bm
+
+            b_out, bm = await _call_with_retry(_invoke_batch)
+            total_in += bm.input_tokens
+            total_out += bm.output_tokens
+            total_cost += bm.estimated_cost_usd
+            total_ms += bm.latency_ms
+
+            for a in b_out.get("assignments") or []:
+                try:
+                    pi = int(a["paper_index"])
+                    si = int(a["section_index"])
+                    rel = float(a.get("relevance_score") or 1.0)
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if 0 <= pi < n and 0 <= si < len(sections_meta):
+                    sec_buckets[si].append((rel, pi))
+
+        raw_sections = []
+        for si, sm in enumerate(sections_meta):
+            ranked = sorted(sec_buckets[si], key=lambda item: (-item[0], item[1]))
+            ordered_idxs = [pi for _, pi in ranked]
+            raw_sections.append({
+                "subtopic_title": sm.get("subtopic_title") or f"Section {si + 1}",
+                "section_order": si + 1,
+                "scope_summary": sm.get("rationale") or "",
+                "rationale": sm.get("rationale") or "",
+                "core_paper_indices": ordered_idxs[:cap],
+                "supporting_paper_indices": ordered_idxs[cap:],
+                "search_queries": sm.get("search_queries") or [],
+            })
+
+        validated = self._validate_and_cap_section_allocation(
+            raw_sections, papers_catalog, overarching_topic, max_papers_per_section=cap
+        )
+        agg_metrics = AIUsageMetrics(
+            model_name=arch_metrics.model_name,
+            stage="section_allocate",
+            input_tokens=total_in,
+            output_tokens=total_out,
+            estimated_cost_usd=round(total_cost, 6),
+            latency_ms=total_ms,
+        )
+        return validated, agg_metrics
 
 
 _active_provider: BaseAIProvider = GeminiAIProvider()

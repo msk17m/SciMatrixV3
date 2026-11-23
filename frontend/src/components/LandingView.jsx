@@ -59,9 +59,22 @@ const COMPARISON_ROWS = [
   },
 ];
 
-export default function LandingView({ onOpenAuth, schemaColumns }) {
+export default function LandingView({ onOpenAuth, schemaColumns, platformConfig = null }) {
   const [previewIdx, setPreviewIdx] = useState(0);
   const activeDemo = DEMO_PAPERS[previewIdx];
+
+  const modPkgs = platformConfig?.modular_packages || [];
+  const bundlePkgs = platformConfig?.bundle_packages || [];
+  const singlePkg = modPkgs.find((p) => p.code === "mod_matrix_29") || modPkgs[0];
+  const fortnightPkg = bundlePkgs.find((p) => p.code === "fortnight_249");
+  const proPkg = bundlePkgs.find((p) => p.code === "pro_monthly_349");
+
+  const singlePrice = Math.round(singlePkg?.amount_inr ?? 29);
+  const singleReg = Math.round(singlePkg?.regular_inr ?? 59);
+  const fortnightPrice = Math.round(fortnightPkg?.amount_inr ?? 249);
+  const fortnightReg = Math.round(fortnightPkg?.regular_inr ?? 499);
+  const proPrice = Math.round(proPkg?.amount_inr ?? 349);
+  const studentPct = platformConfig?.student_discount_percent ?? 30;
 
   return (
     <div className="landing-container">
@@ -105,7 +118,7 @@ export default function LandingView({ onOpenAuth, schemaColumns }) {
         <div className="hero-sub-trust">
           <span>✓ 1 free Quick Review on email verification</span>
           <span>·</span>
-          <span>✓ Full 20-paper matrix from ₹19</span>
+          <span>✓ Full 20-paper matrix from ₹{singlePrice}</span>
           <span>·</span>
           <span>✓ 1-Click Raw PDF Shredding &amp; Verbatim Page Citations</span>
         </div>
@@ -291,11 +304,11 @@ export default function LandingView({ onOpenAuth, schemaColumns }) {
           <div className="pricing-card featured">
             <div>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
-                <span className="pricing-tier-name">Single Full Review</span>
+                <span className="pricing-tier-name">{singlePkg?.name || "Single 20-Col Matrix Pass"}</span>
                 <span className="meta-chip risk-low">Pay-As-You-Go</span>
               </div>
               <div className="pricing-price">
-                ₹19 <span className="price-strike">₹49</span>
+                ₹{singlePrice} {singleReg > singlePrice && <span className="price-strike">₹{singleReg}</span>}
               </div>
               <ul className="pricing-features">
                 <li>✓ <strong>1 Full Review</strong> (2–20 papers, all 20 columns)</li>
@@ -306,15 +319,15 @@ export default function LandingView({ onOpenAuth, schemaColumns }) {
               </ul>
             </div>
             <button type="button" className="btn-primary" onClick={() => onOpenAuth("register")}>
-              Get Started — ₹19
+              Get Started — ₹{singlePrice}
             </button>
           </div>
 
           <div className="pricing-card">
             <div>
-              <div className="pricing-tier-name">Fortnight Research Pass</div>
+              <div className="pricing-tier-name">{fortnightPkg?.name || "Fortnight Thesis Sprint"}</div>
               <div className="pricing-price">
-                ₹199 <span className="price-strike">₹349</span> <span>/ 2 wks</span>
+                ₹{fortnightPrice} {fortnightReg > fortnightPrice && <span className="price-strike">₹{fortnightReg}</span>} <span>/ 2 wks</span>
               </div>
               <ul className="pricing-features">
                 <li>✓ <strong>8 Full Reviews for 14 days</strong></li>
@@ -325,24 +338,24 @@ export default function LandingView({ onOpenAuth, schemaColumns }) {
               </ul>
             </div>
             <button type="button" className="btn-secondary" style={{ justifyContent: "center" }} onClick={() => onOpenAuth("register")}>
-              Choose Fortnight Pass — ₹199
+              Choose Fortnight Pass — ₹{fortnightPrice}
             </button>
           </div>
 
           <div className="pricing-card">
             <div>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
-                <span className="pricing-tier-name">Pro Researcher Monthly</span>
-                <span className="meta-chip">Save 82% vs. $20/mo</span>
+                <span className="pricing-tier-name">{proPkg?.name || "Pro Researcher Monthly"}</span>
+                <span className="meta-chip">Save 80% vs. $20/mo</span>
               </div>
               <div className="pricing-price">
-                ₹299 <span>/ month</span>
+                ₹{proPrice} <span>/ month</span>
               </div>
               <ul className="pricing-features">
                 <li>✓ <strong>15 Full Reviews / month</strong> (all 20 columns)</li>
                 <li>✓ <strong>Unlimited Quick Reviews</strong> + all <strong>4 exports</strong></li>
                 <li>✓ <strong>PayU UPI AutoPay</strong> (no card required)</li>
-                <li>✓ Cancel mandate anytime from Billing</li>
+                <li>✓ {studentPct}% Student ID Discount available inside Billing</li>
               </ul>
             </div>
             <button type="button" className="btn-secondary" style={{ justifyContent: "center" }} onClick={() => onOpenAuth("register")}>

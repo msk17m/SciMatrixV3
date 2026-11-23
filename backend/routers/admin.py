@@ -1,7 +1,7 @@
 """Owner Administrative Telemetry, Support Credit Grants, and Storage Retention Maintenance Router."""
 
 import json
-from typing import Optional
+from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func
@@ -462,5 +462,143 @@ def admin_reset_user_password(
     db.commit()
     db.refresh(target)
     return {"ok": True, "user_id": target.id, "email": target.email, "temporary_password": new_pass}
+
+
+class AdminUpdatePackageRequest(BaseModel):
+    enabled: Optional[bool] = None
+    name: Optional[str] = Field(default=None, min_length=2, max_length=140)
+    badge: Optional[str] = Field(default=None, max_length=64)
+    description: Optional[str] = Field(default=None, max_length=500)
+    amount_inr: Optional[float] = Field(default=None, ge=0, le=500000)
+    regular_inr: Optional[float] = Field(default=None, ge=0, le=500000)
+    student_amount_inr: Optional[float] = Field(default=None, ge=0, le=500000)
+    credits: Optional[int] = Field(default=None, ge=0, le=5000)
+    monthly_quota: Optional[int] = Field(default=None, ge=0, le=5000)
+    search_credits: Optional[int] = Field(default=None, ge=0, le=100000)
+    studio_credits: Optional[int] = Field(default=None, ge=0, le=100000)
+    audit_credits: Optional[int] = Field(default=None, ge=0, le=100000)
+    studio_pass_days: Optional[int] = Field(default=None, ge=0, le=3650)
+    custom_queries_per_session: Optional[int] = Field(default=None, ge=0, le=200)
+
+
+class AdminUpdateFeaturesRequest(BaseModel):
+    feature_flags: Optional[Dict[str, bool]] = None
+    quota_limits: Optional[Dict[str, int]] = None
+    student_discount_percent: Optional[int] = Field(default=None, ge=0, le=90)
+    announcement_banner: Optional[str] = Field(default=None, max_length=500)
+
+
+@router.get("/config")
+def admin_get_platform_config(
+    admin_user: UserModel = Depends(require_admin),  # noqa: ARG001
+    db: Session = Depends(get_db),
+):
+    """Returns full live pricing catalog (including disabled/legacy plans), feature flags, and quotas."""
+    from backend.services.platform_config_service import get_effective_catalog
+
+    catalog = get_effective_catalog(db=db, include_disabled=True)
+    catalog["unit_cost_benchmarks"] = {
+        "cold_20p_section_inr": 5.45,
+        "warm_40pct_20p_section_inr": 3.66,
+        "payu_fee_pct": 2.3,
+    }
+    return catalog
+
+
+@router.put("/config/packages/{package_code}")
+def admin_update_package_config(
+    package_code: str,
+    req: AdminUpdatePackageRequest,
+    request: Request,
+    admin_user: UserModel = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Updates dynamic pricing, enabled toggle, badge, description, and entitlements for a billing package."""
+    from backend.services.platform_config_service import update_package_override
+
+    updates = req.model_dump(exclude_unset=True)
+    if not updates:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No package fields provided to update.")
+    try:
+        updated_pkg = update_package_override(
+            db=db,
+            package_code=package_code,
+            updates=updates,
+            admin_user_id=admin_user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    record_audit_log(
+        db,
+        action="admin_update_package_config",
+        user_id=admin_user.id,
+        target_type="package",
+        target_id=package_code,
+        ip_address=get_client_ip(request),
+        metadata=updates,
+    )
+    db.commit()
+    return {"ok": True, "package": updated_pkg}
+
+
+@router.put("/config/features")
+def admin_update_features_and_limits(
+    req: AdminUpdateFeaturesRequest,
+    request: Request,
+    admin_user: UserModel = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Updates live platform feature flags, numeric quota limits, student discount %, and announcement banner."""
+    from backend.services.platform_config_service import update_platform_features_and_limits
+
+    quotas = dict(req.quota_limits or {})
+    if req.student_discount_percent is not None:
+        quotas["student_discount_percent"] = req.student_discount_percent
+
+    try:
+        catalog = update_platform_features_and_limits(
+            db=db,
+            feature_flags=req.feature_flags,
+            quota_limits=quotas if quotas else None,
+            announcement_banner=req.announcement_banner,
+            admin_user_id=admin_user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    record_audit_log(
+        db,
+        action="admin_update_features_config",
+        user_id=admin_user.id,
+        target_type="platform_config",
+        target_id="features_and_quotas",
+        ip_address=get_client_ip(request),
+        metadata=req.model_dump(exclude_unset=True),
+    )
+    db.commit()
+    return {"ok": True, **catalog}
+
+
+@router.post("/config/reset")
+def admin_reset_platform_config(
+    request: Request,
+    admin_user: UserModel = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Resets all Admin pricing, feature flag, and quota overrides back to factory defaults."""
+    from backend.services.platform_config_service import reset_platform_config
+
+    catalog = reset_platform_config(db=db, admin_user_id=admin_user.id)
+    record_audit_log(
+        db,
+        action="admin_reset_platform_config",
+        user_id=admin_user.id,
+        target_type="platform_config",
+        target_id="all",
+        ip_address=get_client_ip(request),
+    )
+    db.commit()
+    return {"ok": True, **catalog}
 
 

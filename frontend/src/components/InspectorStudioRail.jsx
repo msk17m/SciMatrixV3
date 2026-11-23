@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { downloadExportFile } from "../api";
+import PdfVisualModal from "./PdfVisualModal";
 
 const INSPECTOR_FIELDS = [
   { key: "research_question", label: "Research Question" },
@@ -65,6 +66,7 @@ export default function InspectorStudioRail({
   const [railTab, setRailTab] = useState("inspector"); // "inspector" | "studio"
   const [copiedFmt, setCopiedFmt] = useState("");
   const [downloadingFmt, setDownloadingFmt] = useState("");
+  const [visualModalAssetId, setVisualModalAssetId] = useState("");
 
   useEffect(() => {
     if (selectedQuote) {
@@ -75,6 +77,8 @@ export default function InspectorStudioRail({
   const matrices = results?.matrices || [];
   const activePaper = matrices[selectedPaperIdx] || matrices[0] || null;
   const activeIdx = matrices[selectedPaperIdx] ? selectedPaperIdx : 0;
+  const activePaperRecord = (results?.papers || [])[activeIdx] || null;
+  const activeVisuals = activePaperRecord?.visual_assets || [];
 
   const clusterCount = results?.synthesis?.clusters?.length || 0;
   const conflictCount = results?.synthesis?.disagreements?.length || 0;
@@ -270,6 +274,29 @@ export default function InspectorStudioRail({
                   </button>
                 </div>
 
+                {activeVisuals.length > 0 && (
+                  <div className="refcard-field-card" style={{ marginTop: "8px" }}>
+                    <div className="refcard-field-head">
+                      <span>Extracted Figures &amp; Tables ({activeVisuals.length})</span>
+                    </div>
+                    <div className="visual-chips-row">
+                      {activeVisuals.slice(0, 6).map((v) => (
+                        <button
+                          key={v.asset_id}
+                          type="button"
+                          className={`visual-chip ${v.kind || "figure"}`}
+                          title={v.caption || v.label}
+                          onClick={() => setVisualModalAssetId(v.asset_id)}
+                        >
+                          <span>{v.kind === "table" ? "⊞" : v.kind === "diagram" ? "🖼" : "📈"}</span>
+                          <span>{v.label}</span>
+                          <span className="visual-chip-pg">p.{v.page}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <div className="refcard-fields-list">
                   {INSPECTOR_FIELDS.map((field) => {
                     const cell = activePaper[field.key];
@@ -443,6 +470,18 @@ export default function InspectorStudioRail({
           </div>
         )}
       </div>
+      {visualModalAssetId && activePaperRecord && (
+        <PdfVisualModal
+          sessionId={sessionId}
+          paperId={activePaperRecord.id}
+          paperTitle={activePaper?.paper_title || activePaperRecord.filename}
+          doi={activePaper?.doi || null}
+          pdfAvailable={activePaperRecord.pdf_available !== false}
+          visualAssets={activeVisuals}
+          initialAssetId={visualModalAssetId}
+          onClose={() => setVisualModalAssetId("")}
+        />
+      )}
     </aside>
   );
 }

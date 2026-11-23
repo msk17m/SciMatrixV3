@@ -109,7 +109,7 @@ def _activate_complimentary_pack(
     ip_address: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Instantly activates any credit pack or subscription at ₹0 for complimentary VIP accounts."""
-    pkg = get_billing_package(plan_code)
+    pkg = get_billing_package(plan_code, db=db)
     if not pkg:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid billing package.")
     validate_package_eligibility(user, pkg)
@@ -191,7 +191,9 @@ def _activate_complimentary_pack(
 
 @router.get("/plans")
 def list_billing_plans(request: Request, db: Session = Depends(get_db)):
-    """Returns server-authoritative INR pricing packages, v3 modular/bundle catalogs, and gateway availability."""
+    """Returns server-authoritative INR pricing packages, live admin overrides, and gateway availability."""
+    from backend.services.platform_config_service import get_effective_catalog
+
     payu_ok = is_payu_configured()
     rzp_ok = is_razorpay_configured()
 
@@ -209,20 +211,19 @@ def list_billing_plans(request: Request, db: Session = Depends(get_db)):
         except Exception:
             pass
 
+    catalog = get_effective_catalog(db=db, include_disabled=False)
+    student_pct = int(catalog["student_discount_percent"])
+
     packages = []
-    for pkg in config.BILLING_PACKAGES.values():
+    for pkg in catalog["packages"]:
         item = dict(pkg)
-        item["amount_inr"] = round(item.get("amount_paise", 0) / 100, 2)
-        item["regular_inr"] = round(item.get("regular_paise", 0) / 100, 2)
         if is_vip:
             item["is_complimentary_vip"] = True
         packages.append(item)
 
     modular_packages = []
-    for pkg in config.V3_MODULAR_PACKAGES.values():
+    for pkg in catalog["modular_packages"]:
         item = dict(pkg)
-        item["amount_inr"] = round(item.get("amount_paise", 0) / 100, 2)
-        item["regular_inr"] = round(item.get("regular_paise", 0) / 100, 2)
         if pkg.get("one_time_per_user") and auth_user and bool(auth_user.welcome_pass_used):
             item["already_used"] = True
         if is_vip:
@@ -230,17 +231,15 @@ def list_billing_plans(request: Request, db: Session = Depends(get_db)):
         modular_packages.append(item)
 
     bundle_packages = []
-    for pkg in config.V3_BUNDLE_PACKAGES.values():
+    for pkg in catalog["bundle_packages"]:
         item = dict(pkg)
-        item["amount_inr"] = round(item.get("amount_paise", 0) / 100, 2)
-        item["regular_inr"] = round(item.get("regular_paise", 0) / 100, 2)
-        if item.get("student_amount_paise") is not None:
-            item["student_amount_inr"] = round(item["student_amount_paise"] / 100, 2)
         item["effective_code"] = (
-            item["student_code"] if (student_verified and item.get("student_code")) else item["code"]
+            item["student_code"] if (student_verified and item.get("student_code") and catalog["feature_flags"].get("student_discount_enabled", True)) else item["code"]
         )
         item["effective_amount_inr"] = (
-            item.get("student_amount_inr", item["amount_inr"]) if student_verified else item["amount_inr"]
+            item.get("student_amount_inr", item["amount_inr"])
+            if (student_verified and catalog["feature_flags"].get("student_discount_enabled", True))
+            else item["amount_inr"]
         )
         if is_vip:
             item["is_complimentary_vip"] = True
@@ -255,13 +254,16 @@ def list_billing_plans(request: Request, db: Session = Depends(get_db)):
         "subscriptions_configured": True if is_vip else bool(payu_ok or (rzp_ok and config.RAZORPAY_PRO_PLAN_ID)),
         "is_complimentary_vip": is_vip,
         "student_verified": student_verified,
-        "student_discount_percent": config.STUDENT_DISCOUNT_PERCENT,
+        "student_discount_percent": student_pct,
         "payu_si_mode": config.PAYU_SI_MODE,
         "enforce_upi_autopay": config.PAYU_ENFORCE_UPI_AUTOPAY,
         "grace_days": config.SUBSCRIPTION_GRACE_DAYS,
         "packages": packages,
         "modular_packages": modular_packages,
         "bundle_packages": bundle_packages,
+        "feature_flags": catalog["feature_flags"],
+        "quota_limits": catalog["quota_limits"],
+        "announcement_banner": catalog["announcement_banner"],
     }
 
 

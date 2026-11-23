@@ -470,39 +470,25 @@ export default function BillingModal({ user, returnTxnid = "", onClose, onUserUp
   const isStudentVerified = Boolean(user?.student_verified || user?.student_id_status === "verified");
   const isAcademicDomain = /\.(ac\.in|edu|edu\.in|res\.in|org\.in|ac\.uk|edu\.au)$/i.test(user?.email || "");
 
-  // Organize modular passes & bundle packages cleanly from server response + v3 fallbacks
+  // Organize modular passes & bundle packages strictly from live server catalog (with offline fallback)
   const { bundlePackages, modularPackages } = useMemo(() => {
-    const allServerPkgs = [
-      ...(plansData?.packages || []),
-      ...(plansData?.modular_packages || []),
-      ...(plansData?.bundle_packages || []),
-    ];
-    const byCode = new Map();
-    allServerPkgs.forEach((p) => {
-      if (p?.code) byCode.set(p.code, p);
-    });
-
-    const bundles = FALLBACK_BUNDLES.map((fb) => {
-      const serverMatch = byCode.get(fb.code);
-      return serverMatch ? { ...fb, ...serverMatch } : fb;
-    });
-
-    const modular = FALLBACK_MODULAR_PASSES.map((fb) => {
-      const serverMatch = byCode.get(fb.code);
-      return serverMatch ? { ...fb, ...serverMatch } : fb;
-    });
-
-    // Include any extra server legacy/quick packages not already in bundles or modular
-    const knownCodes = new Set([...bundles.map((b) => b.code), ...modular.map((m) => m.code)]);
-    allServerPkgs.forEach((p) => {
-      if (p?.code && !knownCodes.has(p.code) && !p.requires_student_verified) {
-        if (p.tier_group === "bundle") bundles.push(p);
-        else modular.push(p);
-        knownCodes.add(p.code);
-      }
-    });
-
-    return { bundlePackages: bundles, modularPackages: modular };
+    if (plansData) {
+      const serverBundles = Array.isArray(plansData.bundle_packages) ? [...plansData.bundle_packages] : [];
+      const serverModular = Array.isArray(plansData.modular_packages) ? [...plansData.modular_packages] : [];
+      const showLegacy = Boolean(plansData.feature_flags?.legacy_v1_packs_enabled);
+      const serverLegacy = Array.isArray(plansData.packages) ? plansData.packages : [];
+      const seen = new Set([...serverBundles.map((b) => b.code), ...serverModular.map((m) => m.code)]);
+      serverLegacy.forEach((p) => {
+        if (p?.code && !seen.has(p.code) && !p.requires_student_verified) {
+          if (p.kind !== "free_trial" && !showLegacy) return;
+          if (p.tier_group === "bundle") serverBundles.push(p);
+          else serverModular.push(p);
+          seen.add(p.code);
+        }
+      });
+      return { bundlePackages: serverBundles, modularPackages: serverModular };
+    }
+    return { bundlePackages: FALLBACK_BUNDLES, modularPackages: FALLBACK_MODULAR_PASSES };
   }, [plansData]);
 
   const sub = dashboard?.subscription || user?.subscription || null;
@@ -512,7 +498,10 @@ export default function BillingModal({ user, returnTxnid = "", onClose, onUserUp
 
   const renderPackageCard = (pkg, applyStudentDiscount = false) => {
     const isVip = Boolean(pkg.is_complimentary_vip || plansData?.is_complimentary_vip);
-    const useStudentVariant = applyStudentDiscount && isStudentVerified && pkg.student_code && pkg.student_amount_paise;
+    const studentPct = Number(plansData?.student_discount_percent ?? 30);
+    const studentDiscountAllowed = plansData?.feature_flags?.student_discount_enabled !== false;
+    const useStudentVariant =
+      applyStudentDiscount && studentDiscountAllowed && isStudentVerified && pkg.student_code && pkg.student_amount_paise;
     const effectiveCode = useStudentVariant ? pkg.student_code : pkg.code;
     const effectivePaise = useStudentVariant ? pkg.student_amount_paise : pkg.amount_paise;
     const amountInr = Math.round((effectivePaise || 0) / 100);
@@ -536,7 +525,7 @@ export default function BillingModal({ user, returnTxnid = "", onClose, onUserUp
     const checkoutPkg = {
       ...pkg,
       code: effectiveCode,
-      name: useStudentVariant ? `${pkg.name} (Student 30% Off)` : pkg.name,
+      name: useStudentVariant ? `${pkg.name} (Student ${studentPct}% Off)` : pkg.name,
       amount_paise: effectivePaise,
       is_complimentary_vip: isVip,
     };
@@ -550,9 +539,9 @@ export default function BillingModal({ user, returnTxnid = "", onClose, onUserUp
             : ""
         }`}
       >
-        {(useStudentVariant ? "30% Student Discount" : pkg.badge) && (
+        {(useStudentVariant ? `${studentPct}% Student Discount` : pkg.badge) && (
           <div className="pricing-badge-strip">
-            {useStudentVariant ? "30% Student Discount" : pkg.badge}
+            {useStudentVariant ? `${studentPct}% Student Discount` : pkg.badge}
           </div>
         )}
 
@@ -577,10 +566,10 @@ export default function BillingModal({ user, returnTxnid = "", onClose, onUserUp
             )}
           </div>
 
-          {!useStudentVariant && pkg.student_amount_paise && (
+          {!useStudentVariant && studentDiscountAllowed && pkg.student_amount_paise && (
             <div style={{ fontSize: "0.73rem", color: "var(--emerald)", fontWeight: 700 }}>
               Student ID Price: ₹{Math.round(pkg.student_amount_paise / 100)}
-              {cycleLabel} (30% Off)
+              {cycleLabel} ({studentPct}% Off)
             </div>
           )}
 

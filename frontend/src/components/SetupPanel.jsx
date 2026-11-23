@@ -3,6 +3,7 @@ import PaperSearchPanel from "./PaperSearchPanel";
 
 export default function SetupPanel({
   user,
+  platformConfig = null,
   mode,
   topic,
   sessionId,
@@ -40,7 +41,12 @@ export default function SetupPanel({
     }
   }, [initialSearchQuery]);
 
-  const maxPapers = mode === "full" ? 20 : 3;
+  const maxFull = platformConfig?.quota_limits?.max_papers_full ?? 20;
+  const maxQuick = platformConfig?.quota_limits?.max_papers_quick ?? 3;
+  const maxPapers = mode === "full" ? maxFull : maxQuick;
+  const matrixPassPkg = (platformConfig?.modular_packages || []).find((p) => p.code === "mod_matrix_29");
+  const fullPassInr = Math.round(matrixPassPkg?.amount_inr ?? 29);
+  const fullPassRegInr = Math.round(matrixPassPkg?.regular_inr ?? 59);
   const hasFullEntitlement =
     user?.role === "admin" ||
     (user?.full_review_credits || 0) > 0 ||
@@ -96,20 +102,19 @@ export default function SetupPanel({
 
       {/* SECTION 1 (TOP): Dedicated Multi-Sub-Topic Project Organizer + AI Semantic Search Header Cards */}
       <div className="top-feature-sections-grid">
-        {/* 1A: Multi-Sub-Topic Project Section */}
+        {/* 1A: Multi-Sub-Topic Project & One-Input Thesis Orchestrator */}
         <div className="dedicated-top-card project-top-card">
           <div className="dedicated-card-head">
             <div>
-              <span className="studio-eyebrow">Multi-Session Thesis Organizer</span>
-              <h3>Multi-Sub-Topic Project Workspace</h3>
+              <span className="studio-eyebrow">One-Input PDF + Excel + RIS + BibTeX</span>
+              <h3>Multi-Section Thesis &amp; Report Orchestrator</h3>
             </div>
             {activeProject && (
               <span className="meta-chip risk-low">Attached</span>
             )}
           </div>
           <p className="dedicated-card-desc">
-            Working on a large review or thesis (&gt;20 papers)? Group multiple 20-paper sub-topic sessions (e.g.,
-            Architecture, Datasets, Clinical Validation) under one unified Project.
+            Drop multiple PDFs, Excel/CSV reference sheets, <code>.ris</code>, and <code>.bib</code> files in one place. AI designs report sections and allocates &le;{maxFull} papers per section matrix.
           </p>
           {activeProject ? (
             <div className="attached-project-box">
@@ -117,13 +122,13 @@ export default function SetupPanel({
                 <div style={{ fontSize: "0.72rem", color: "var(--text-muted)", fontWeight: 600 }}>Active Project</div>
                 <div style={{ fontWeight: 700, fontSize: "0.88rem", color: "var(--text-main)" }}>
                   {activeProject.title}
-                  {activeSubtopic ? ` · Sub-Topic: ${activeSubtopic}` : ""}
+                  {activeSubtopic ? ` · Section: ${activeSubtopic}` : ""}
                 </div>
               </div>
               <div style={{ display: "flex", gap: "6px" }}>
                 {onOpenProjects && (
                   <button type="button" className="btn-secondary" onClick={onOpenProjects}>
-                    Switch Sub-Topic
+                    Open Intake Board
                   </button>
                 )}
                 {onClearProjectAttachment && (
@@ -145,7 +150,7 @@ export default function SetupPanel({
               style={{ width: "100%", justifyContent: "center", padding: "10px 14px", fontWeight: 700 }}
               onClick={onOpenProjects}
             >
-              + Attach or Create Multi-Sub-Topic Project →
+              + Open One-Input Multi-Section Intake Hub →
             </button>
           )}
         </div>
@@ -237,8 +242,10 @@ export default function SetupPanel({
               <div className="mode-card-title">
                 <span>Full Literature Review</span>
                 <div className="price-tag-group">
-                  <span className="price-promo">₹29</span>
-                  <span className="price-strike">₹59</span>
+                  <span className="price-promo">₹{fullPassInr}</span>
+                  {fullPassRegInr > fullPassInr && (
+                    <span className="price-strike">₹{fullPassRegInr}</span>
+                  )}
                 </div>
               </div>
               <div className="mode-card-desc">

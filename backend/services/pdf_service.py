@@ -9,6 +9,9 @@ from fastapi import UploadFile
 import pymupdf
 
 from backend.config import MAX_FILE_SIZE_MB, MAX_PDF_PAGES, MIN_PDF_PAGES
+from backend.services.pdf_visual_service import extract_pdf_visual_manifest
+
+_FIRST_PAGE_DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)", re.IGNORECASE)
 
 ACADEMIC_MARKERS = {
     "abstract",
@@ -153,6 +156,15 @@ def process_and_trim_pdf_bytes(pdf_bytes: bytes) -> Dict[str, Any]:
         for new_page_num, orig_idx in enumerate(kept_indices, start=1)
     }
 
+    try:
+        visual_assets = extract_pdf_visual_manifest(trimmed_bytes, kept_page_texts)
+    except Exception:
+        visual_assets = []
+
+    p1_text = kept_page_texts.get("1") or ""
+    doi_m = _FIRST_PAGE_DOI_RE.search(p1_text[:2500])
+    extracted_doi = doi_m.group(1).rstrip(".,;)").lower() if doi_m else None
+
     return {
         "file_sha256": file_sha256,
         "trimmed_bytes": trimmed_bytes,
@@ -161,6 +173,8 @@ def process_and_trim_pdf_bytes(pdf_bytes: bytes) -> Dict[str, Any]:
         "pages_trimmed": pages_trimmed,
         "appendices_kept": appendices_kept,
         "page_texts": kept_page_texts,
+        "visual_assets": visual_assets,
+        "extracted_doi": extracted_doi,
         "is_scanned": total_chars <= 400,
     }
 

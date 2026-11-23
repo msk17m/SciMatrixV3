@@ -300,6 +300,110 @@ export async function uploadLibraryBulkPdfs(files, projectId = null) {
   });
 }
 
+export async function fetchAuthenticatedBlobUrl(path) {
+  const resp = await _fetchBlobWithAuth(path);
+  if (!resp.ok) {
+    let msg = `Request failed (${resp.status})`;
+    try {
+      const errJson = await resp.json();
+      if (errJson && errJson.detail) msg = errJson.detail;
+    } catch {
+      // ignore
+    }
+    throw new ApiError(msg, resp.status);
+  }
+  const blob = await resp.blob();
+  return URL.createObjectURL(blob);
+}
+
+export async function fetchPaperVisualTableData(sessionId, paperId, assetId) {
+  return apiRequest(
+    `/api/sessions/${encodeURIComponent(sessionId)}/papers/${encodeURIComponent(paperId)}/visuals/${encodeURIComponent(assetId)}/table-data`
+  );
+}
+
+export async function uploadProjectBulkFiles(
+  projectId,
+  files,
+  { isConfidential = false, enrichMetadata = true } = {}
+) {
+  const formData = new FormData();
+  (files || []).forEach((f) => formData.append("files", f));
+  formData.append("is_confidential", isConfidential ? "true" : "false");
+  formData.append("enrich_metadata", enrichMetadata ? "true" : "false");
+  return apiRequest(`/api/projects/${encodeURIComponent(projectId)}/bulk-ingest`, {
+    method: "POST",
+    body: formData,
+  });
+}
+
+export async function aiAllocateProjectSections(projectId, payload = {}) {
+  return apiRequest(`/api/projects/${encodeURIComponent(projectId)}/ai-allocate-sections`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function materializeProjectSection(projectId, bucketId, payload = {}) {
+  return apiRequest(
+    `/api/projects/${encodeURIComponent(projectId)}/sections/${encodeURIComponent(bucketId)}/materialize-session`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function attachPdfToSectionPaper(projectId, bucketId, libraryPaperId, file) {
+  const formData = new FormData();
+  formData.append("library_paper_id", libraryPaperId);
+  formData.append("file", file);
+  return apiRequest(
+    `/api/projects/${encodeURIComponent(projectId)}/sections/${encodeURIComponent(bucketId)}/attach-pdf`,
+    {
+      method: "POST",
+      body: formData,
+    }
+  );
+}
+
+export async function runProjectBatchMatrices(projectId, payload = {}) {
+  return apiRequest(`/api/projects/${encodeURIComponent(projectId)}/run-batch-matrices`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getProjectBatchStatus(projectId) {
+  return apiRequest(`/api/projects/${encodeURIComponent(projectId)}/batch-status`);
+}
+
+export async function fetchPublicConfig() {
+  return apiRequest("/api/config/public", { method: "GET" }, false);
+}
+
+export async function fetchAdminConfig() {
+  return apiRequest("/api/admin/config");
+}
+
+export async function updateAdminPackageConfig(packageCode, updates) {
+  return apiRequest(`/api/admin/config/packages/${encodeURIComponent(packageCode)}`, {
+    method: "PUT",
+    body: JSON.stringify(updates),
+  });
+}
+
+export async function updateAdminFeaturesConfig(payload) {
+  return apiRequest("/api/admin/config/features", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function resetAdminConfig() {
+  return apiRequest("/api/admin/config/reset", { method: "POST" });
+}
+
 let razorpayScriptPromise = null;
 
 export function loadRazorpayCheckoutScript() {

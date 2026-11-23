@@ -3,6 +3,7 @@ import {
   ApiError,
   DEFAULT_MATRIX_COLUMNS,
   apiRequest,
+  fetchPublicConfig,
   getAccessToken,
   getCachedUser,
   getRefreshToken,
@@ -58,6 +59,7 @@ export default function App() {
     );
 
   const [schemaColumns, setSchemaColumns] = useState(DEFAULT_MATRIX_COLUMNS);
+  const [platformConfig, setPlatformConfig] = useState(null);
 
   // Modals & Drawers
   const [authModal, setAuthModal] = useState(null); // { mode, resetToken } | null
@@ -327,6 +329,12 @@ export default function App() {
             if (!cancelled && s?.columns?.length) {
               setSchemaColumns(s.columns);
             }
+          })
+          .catch(() => { });
+
+        fetchPublicConfig()
+          .then((cfg) => {
+            if (!cancelled && cfg) setPlatformConfig(cfg);
           })
           .catch(() => { });
 
@@ -1141,6 +1149,7 @@ export default function App() {
           )}
           <LandingView
             schemaColumns={schemaColumns}
+            platformConfig={platformConfig}
             onOpenAuth={(initialMode) => setAuthModal({ mode: initialMode })}
           />
           <footer className="site-footer">
@@ -1336,6 +1345,10 @@ export default function App() {
                   : ""
               }`}
             >
+              {platformConfig?.announcement_banner && (
+                <div className="announcement-strip">{platformConfig.announcement_banner}</div>
+              )}
+
               {banner && (
                 <div className={`alert-banner ${banner.type || "info"}`}>
                   <span>{banner.text}</span>
@@ -1352,6 +1365,7 @@ export default function App() {
               {viewMode === "upload" ? (
                 <SetupPanel
                   user={user}
+                  platformConfig={platformConfig}
                   mode={mode}
                   topic={topic}
                   sessionId={sessionId}
@@ -1541,6 +1555,8 @@ export default function App() {
         {showProjects && user && (
           <ProjectSubtopicBoard
             activeProjectId={activeProject?.id || null}
+            user={user}
+            platformConfig={platformConfig}
             onSelectSubtopicSession={(sessData, proj, subTitle) => {
               setActiveProject(proj);
               setActiveSubtopic(subTitle || "");
@@ -1561,6 +1577,7 @@ export default function App() {
               setShowProjects(false);
               setShowBilling(true);
             }}
+            onUserUpdated={(updated) => setUser(updated)}
             onClose={() => setShowProjects(false)}
           />
         )}
@@ -1616,7 +1633,16 @@ export default function App() {
           />
         )}
 
-        {showAdmin && <AdminConsole onClose={() => setShowAdmin(false)} />}
+        {showAdmin && (
+          <AdminConsole
+            onClose={() => setShowAdmin(false)}
+            onConfigUpdated={() => {
+              fetchPublicConfig()
+                .then((cfg) => cfg && setPlatformConfig(cfg))
+                .catch(() => {});
+            }}
+          />
+        )}
 
         {legalDoc && (
           <LegalModal

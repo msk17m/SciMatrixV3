@@ -106,7 +106,7 @@ def initiate_payu_subscription_checkout(
     persists Subscription + Mandate + Transaction (for recurring plans) or Transaction (for one-time credit packs)
     in pending/initiated state, and returns signed PayU Hosted Checkout form parameters.
     """
-    pkg = get_billing_package(plan_code)
+    pkg = get_billing_package(plan_code, db=db)
     if not pkg or pkg.get("kind") not in {"subscription", "credit_pack"}:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

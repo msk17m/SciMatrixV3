@@ -40,6 +40,7 @@ from backend.services.gemini_service import (
     AIUsageMetrics,
     get_ai_provider,
 )
+from backend.services.pdf_visual_service import extract_pdf_visual_manifest, tag_visuals_for_matrix
 from backend.services.quote_verifier import verify_and_filter_matrix
 from backend.services.storage_service import get_storage
 
@@ -279,6 +280,7 @@ def serialize_session_results(session_obj: SessionModel) -> Dict[str, Any]:
     total_pages_trimmed = 0
     total_appendices_kept = 0
 
+    storage = get_storage()
     for p in session_obj.papers:
         m = json.loads(p.matrix_json) if p.matrix_json else None
         if m:
@@ -296,6 +298,39 @@ def serialize_session_results(session_obj: SessionModel) -> Dict[str, Any]:
                 except Exception:
                     pass
             matrices.append(m)
+
+        visual_assets: List[Dict[str, Any]] = []
+        if p.visual_assets_json is not None:
+            try:
+                parsed_v = json.loads(p.visual_assets_json)
+                if isinstance(parsed_v, list):
+                    visual_assets = parsed_v
+            except (ValueError, TypeError):
+                visual_assets = []
+        elif p.storage_key and not session_obj.pdfs_purged and storage.exists(p.storage_key):
+            try:
+                raw_pdf = storage.get_bytes(p.storage_key)
+                pt_vis = json.loads(p.page_texts_json) if p.page_texts_json else {}
+                visual_assets = extract_pdf_visual_manifest(raw_pdf, pt_vis, m)
+                p.visual_assets_json = json.dumps(visual_assets, ensure_ascii=False)
+            except Exception:
+                visual_assets = []
+
+        visual_assets = tag_visuals_for_matrix(visual_assets, m)
+        compact_visuals = [
+            {
+                "asset_id": v.get("asset_id"),
+                "kind": v.get("kind"),
+                "label": v.get("label"),
+                "number": v.get("number"),
+                "caption": v.get("caption"),
+                "page": v.get("page"),
+                "column_tags": v.get("column_tags") or [],
+                "has_table_data": bool(v.get("has_table_data")),
+            }
+            for v in visual_assets
+        ]
+
         total_pages_kept += p.pages_kept or 0
         total_pages_trimmed += p.pages_trimmed or 0
         total_appendices_kept += p.appendices_kept or 0
@@ -310,6 +345,8 @@ def serialize_session_results(session_obj: SessionModel) -> Dict[str, Any]:
             "extraction_status": p.extraction_status,
             "extraction_error": p.extraction_error,
             "upload_order": p.upload_order,
+            "pdf_available": bool(p.storage_key and not session_obj.pdfs_purged and storage.exists(p.storage_key)),
+            "visual_assets": compact_visuals,
             "matrix": m,
         })
 
@@ -498,6 +535,7 @@ async def _run_pipeline_task(session_id: str, run_stress_test: bool) -> Dict[str
 
                     # Layer 1 Dual-Zone Cache (Zone 1 public content-addressed cache: Columns 1-19 only)
                     global_cached_core_str: Optional[str] = None
+                    page_texts = json.loads(p_row.page_texts_json) if p_row.page_texts_json else {}
                     if not cached_matrix_str and not session_is_confidential and not p_is_confidential:
                         global_row = (
                             sub_db.query(GlobalMatrixCacheModel)
@@ -507,10 +545,22 @@ async def _run_pipeline_task(session_id: str, run_stress_test: bool) -> Dict[str
                             )
                             .first()
                         )
+                        if not global_row and page_texts:
+                            p1_txt = str(page_texts.get("1") or "")[:2500]
+                            doi_m = re.search(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)", p1_txt, re.IGNORECASE)
+                            if doi_m:
+                                norm_doi = doi_m.group(1).rstrip(".,;)").lower()
+                                global_row = (
+                                    sub_db.query(GlobalMatrixCacheModel)
+                                    .filter(
+                                        func.lower(GlobalMatrixCacheModel.canonical_doi) == norm_doi,
+                                        GlobalMatrixCacheModel.prompt_version == config.PROMPT_VERSION,
+                                    )
+                                    .first()
+                                )
                         if global_row:
                             global_cached_core_str = global_row.matrix_core_json
 
-                    page_texts = json.loads(p_row.page_texts_json) if p_row.page_texts_json else {}
                     storage_key = p_row.storage_key
                     fname = p_row.filename
                 finally:

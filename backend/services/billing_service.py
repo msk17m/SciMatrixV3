@@ -66,14 +66,20 @@ def verify_razorpay_webhook_signature(raw_body: bytes, signature: str, webhook_s
     return hmac.compare_digest(expected, signature.strip())
 
 
-def get_billing_package(package_code: str) -> Optional[Dict[str, Any]]:
-    """Looks up a billing package across v1 and v3 extended catalogs."""
-    code = (package_code or "").strip()
-    return config.BILLING_PACKAGES.get(code) or config.EXTENDED_BILLING_PACKAGES.get(code)
+def get_billing_package(package_code: str, db: Optional[Session] = None) -> Optional[Dict[str, Any]]:
+    """Looks up a billing package across v1 and v3 extended catalogs merged with live Admin overrides."""
+    from backend.services.platform_config_service import get_effective_package
+
+    return get_effective_package(package_code, db=db)
 
 
 def validate_package_eligibility(user: UserModel, pkg: Dict[str, Any]) -> None:
-    """Enforces one-time welcome pass and verified student discount eligibility."""
+    """Enforces package availability, one-time welcome pass, and verified student discount eligibility."""
+    if pkg.get("admin_disabled"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"The '{pkg.get('name', pkg.get('code'))}' package is currently disabled by administrator.",
+        )
     if pkg.get("one_time_per_user") and bool(user.welcome_pass_used):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -141,7 +147,7 @@ async def create_razorpay_order(
     ip_address: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Creates a server-priced Razorpay Order for a credit pack."""
-    pkg = get_billing_package(package_code)
+    pkg = get_billing_package(package_code, db=db)
     if not pkg or pkg["kind"] != "credit_pack":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported credit package.")
     validate_package_eligibility(user, pkg)
@@ -232,7 +238,7 @@ def apply_verified_order_entitlement(
     if not order.invoice_number:
         order.invoice_number = _generate_invoice_number()
 
-    pkg = get_billing_package(order.package_code)
+    pkg = get_billing_package(order.package_code, db=db)
     if pkg:
         grant_package_wallet_entitlements(user, pkg, now=now)
         pkg_credits = int(pkg.get("credits") or 0)

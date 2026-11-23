@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
 import CustomFactExplorer from "./CustomFactExplorer";
+import PdfVisualModal from "./PdfVisualModal";
 
 function getQuoteBadgeMeta(claimObj) {
   const status = claimObj?.verification_status;
@@ -32,6 +33,7 @@ export default function MatrixTable({
 }) {
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [localSelectedQuote, setLocalSelectedQuote] = useState(null);
+  const [localVisualTarget, setLocalVisualTarget] = useState(null);
   const [localExplorerOpen, setLocalExplorerOpen] = useState(false);
 
   const isExplorerOpen =
@@ -133,6 +135,77 @@ export default function MatrixTable({
     return rows[matrixIdx] || null;
   };
 
+  const findPaperForMatrix = (matrix, matrixIdx) => {
+    return (
+      papers.find((p) => p?.matrix?.paper_title && p.matrix.paper_title === matrix?.paper_title) ||
+      papers[matrixIdx] ||
+      null
+    );
+  };
+
+  const renderVisualChips = (paperObj, matrix, colTag) => {
+    const allVisuals = paperObj?.visual_assets || [];
+    if (!allVisuals.length) return null;
+    const matched = allVisuals.filter((v) =>
+      Array.isArray(v.column_tags) ? v.column_tags.includes(colTag) : false
+    );
+    const list = matched.length > 0 ? matched : [];
+    if (!list.length) return null;
+
+    const preview = list.slice(0, 3);
+    const extraCount = list.length - preview.length;
+
+    return (
+      <div className="visual-chips-row">
+        {preview.map((asset) => {
+          const icon = asset.kind === "table" ? "⊞" : asset.kind === "diagram" ? "🖼" : "📈";
+          return (
+            <button
+              key={asset.asset_id}
+              type="button"
+              className={`visual-chip ${asset.kind || "figure"}`}
+              title={asset.caption || `${asset.label} (Page ${asset.page}) — Click to view extracted PDF visual`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setLocalVisualTarget({
+                  paperId: paperObj.id,
+                  paperTitle: matrix.paper_title || paperObj.filename,
+                  doi: matrix.doi || null,
+                  pdfAvailable: paperObj.pdf_available !== false,
+                  visualAssets: allVisuals,
+                  initialAssetId: asset.asset_id,
+                });
+              }}
+            >
+              <span aria-hidden="true">{icon}</span>
+              <span>{asset.label}</span>
+              <span className="visual-chip-pg">p.{asset.page}</span>
+            </button>
+          );
+        })}
+        {extraCount > 0 && (
+          <button
+            type="button"
+            className="visual-chip more"
+            onClick={(e) => {
+              e.stopPropagation();
+              setLocalVisualTarget({
+                paperId: paperObj.id,
+                paperTitle: matrix.paper_title || paperObj.filename,
+                doi: matrix.doi || null,
+                pdfAvailable: paperObj.pdf_available !== false,
+                visualAssets: allVisuals,
+                initialAssetId: list[3]?.asset_id || list[0]?.asset_id,
+              });
+            }}
+          >
+            +{extraCount} more
+          </button>
+        )}
+      </div>
+    );
+  };
+
   const renderCell = (matrix, col, matrixIdx) => {
     if (col.isCustom) {
       const row = findCustomRowForMatrix(col.customCol, matrix, matrixIdx);
@@ -219,6 +292,31 @@ export default function MatrixTable({
               )}
             </div>
           )}
+        </div>
+      );
+    }
+
+    if (col.key === "visual_architecture_summary" || col.key === "key_graph_trends") {
+      const colTag = col.key === "visual_architecture_summary" ? "col7" : "col12";
+      const paperObj = findPaperForMatrix(matrix, matrixIdx);
+      const val = matrix[col.key];
+      const textStr =
+        val && typeof val === "object" && "value" in val ? val.value : val;
+      const chipsNode = renderVisualChips(paperObj, matrix, colTag);
+
+      if (!textStr && !chipsNode) {
+        return <span className="null-val">—</span>;
+      }
+      return (
+        <div>
+          {textStr ? (
+            <div>{String(textStr)}</div>
+          ) : (
+            <span className="null-val" style={{ fontSize: "0.74rem" }}>
+              Extracted PDF Visuals
+            </span>
+          )}
+          {chipsNode}
         </div>
       );
     }
@@ -398,6 +496,20 @@ export default function MatrixTable({
           </tbody>
         </table>
       </div>
+
+      {/* PDF Visual Lightbox Modal for Columns 7 & 12 Figures, Plots & Tables */}
+      {localVisualTarget && (
+        <PdfVisualModal
+          sessionId={sessionId}
+          paperId={localVisualTarget.paperId}
+          paperTitle={localVisualTarget.paperTitle}
+          doi={localVisualTarget.doi}
+          pdfAvailable={localVisualTarget.pdfAvailable}
+          visualAssets={localVisualTarget.visualAssets}
+          initialAssetId={localVisualTarget.initialAssetId}
+          onClose={() => setLocalVisualTarget(null)}
+        />
+      )}
 
       {/* Fallback Quote Modal only when used without external Right Inspector */}
       {localSelectedQuote && (

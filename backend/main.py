@@ -207,6 +207,18 @@ def health_check():
     }
 
 
+@app.get("/api/config/public")
+def get_public_platform_config():
+    """Returns live dynamic pricing, feature flags, and quota limits for Landing & Workspace."""
+    from backend.services.platform_config_service import get_effective_catalog
+
+    db = SessionLocal()
+    try:
+        return get_effective_catalog(db=db, include_disabled=False)
+    finally:
+        db.close()
+
+
 @app.get("/api/schema")
 def get_matrix_schema():
     """Single canonical 20-column + bibliographic schema shared across backend, exports, and SPA."""

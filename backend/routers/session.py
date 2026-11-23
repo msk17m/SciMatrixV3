@@ -5,7 +5,7 @@ import json
 import uuid
 from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -20,6 +20,13 @@ from backend.services.pdf_service import (
     read_upload_bounded,
     sanitize_filename,
 )
+from backend.services.pdf_visual_service import (
+    extract_pdf_table_data,
+    extract_pdf_visual_manifest,
+    render_pdf_visual_image,
+    tag_visuals_for_matrix,
+)
+from backend.services.platform_config_service import get_quota_limit, is_feature_enabled
 from backend.services.storage_service import get_storage, shred_session_pdfs_now
 from backend.services.url_import_service import (
     build_academic_fallback_pdf_bytes,
@@ -137,8 +144,16 @@ def create_session(
     is_vip = config.is_full_access_vip_email(current_user.email) or current_user.role == "admin"
     reruns = 99 if is_vip else (config.DEFAULT_FULL_MODE_RERUNS if is_full else 0)
     stress_runs = 99 if is_vip else (config.DEFAULT_STRESS_TEST_RUNS if is_full else 0)
-    custom_queries = 99 if is_vip else (config.DEFAULT_FULL_CUSTOM_QUERIES if is_full else config.DEFAULT_QUICK_CUSTOM_QUERIES)
-    max_papers = config.MAX_PAPERS_FULL if is_full else config.MAX_PAPERS_QUICK
+    custom_queries = (
+        99
+        if is_vip
+        else (
+            get_quota_limit("default_full_custom_queries", db)
+            if is_full
+            else get_quota_limit("default_quick_custom_queries", db)
+        )
+    )
+    max_papers = get_quota_limit("max_papers_full", db) if is_full else get_quota_limit("max_papers_quick", db)
 
     new_session = SessionModel(
         id=session_id,
@@ -269,6 +284,7 @@ def _persist_ingested_paper(
         is_scanned=pdf_info["is_scanned"],
         extraction_status="pending",
         page_texts_json=json.dumps(pdf_info["page_texts"], ensure_ascii=False),
+        visual_assets_json=json.dumps(pdf_info.get("visual_assets") or [], ensure_ascii=False),
         upload_order=next_order,
     )
     db.add(paper_row)
@@ -306,7 +322,7 @@ async def upload_papers(
     if session_obj.status == "processing":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Session is currently processing.")
 
-    max_allowed = config.MAX_PAPERS_FULL if session_obj.mode == "full" else config.MAX_PAPERS_QUICK
+    max_allowed = get_quota_limit("max_papers_full", db) if session_obj.mode == "full" else get_quota_limit("max_papers_quick", db)
     existing_papers = list(session_obj.papers)
     existing_count = len(existing_papers)
 
@@ -385,7 +401,7 @@ async def import_paper_from_url(
     if session_obj.status == "processing":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Session is currently processing.")
 
-    max_allowed = config.MAX_PAPERS_FULL if session_obj.mode == "full" else config.MAX_PAPERS_QUICK
+    max_allowed = get_quota_limit("max_papers_full", db) if session_obj.mode == "full" else get_quota_limit("max_papers_quick", db)
     existing_papers = list(session_obj.papers)
     if len(existing_papers) + 1 > max_allowed:
         raise HTTPException(
@@ -466,3 +482,136 @@ def delete_paper(
         sess.synthesis_stale = True
     db.commit()
     return {"ok": True, "deleted_paper_id": paper_id}
+
+
+def _get_session_paper_or_404(db: Session, session_id: str, paper_id: int, user_id: str) -> tuple[SessionModel, PaperModel]:
+    sess = get_owned_session_or_404(db, session_id, user_id)
+    paper = (
+        db.query(PaperModel)
+        .filter(PaperModel.session_id == sess.id, PaperModel.id == paper_id)
+        .first()
+    )
+    if not paper:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Paper not found in this session.")
+    return sess, paper
+
+
+def _load_or_extract_paper_visuals(db: Session, paper: PaperModel) -> List[Dict[str, Any]]:
+    storage = get_storage()
+    assets: List[Dict[str, Any]] = []
+    loaded = False
+    if paper.visual_assets_json is not None:
+        try:
+            parsed = json.loads(paper.visual_assets_json)
+            if isinstance(parsed, list):
+                assets = parsed
+                loaded = True
+        except (ValueError, TypeError):
+            pass
+
+    if not loaded and paper.storage_key and storage.exists(paper.storage_key):
+        try:
+            pdf_bytes = storage.get_bytes(paper.storage_key)
+            pt = json.loads(paper.page_texts_json) if paper.page_texts_json else {}
+            mat = json.loads(paper.matrix_json) if paper.matrix_json else None
+            assets = extract_pdf_visual_manifest(pdf_bytes, pt, mat)
+            paper.visual_assets_json = json.dumps(assets, ensure_ascii=False)
+            db.commit()
+        except Exception:
+            assets = []
+
+    mat = None
+    if paper.matrix_json:
+        try:
+            mat = json.loads(paper.matrix_json)
+        except (ValueError, TypeError):
+            mat = None
+    return tag_visuals_for_matrix(assets, mat)
+
+
+@router.get("/sessions/{session_id}/papers/{paper_id}/visuals")
+def list_paper_visual_assets(
+    session_id: str,
+    paper_id: int,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Returns extracted Figure/Diagram/Plot/Table manifest for a session paper."""
+    if not is_feature_enabled("visual_figures_tables_enabled", db):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Visual figure extraction is currently disabled.")
+    sess, paper = _get_session_paper_or_404(db, session_id, paper_id, current_user.id)
+    assets = _load_or_extract_paper_visuals(db, paper)
+    pdf_available = bool(paper.storage_key and not sess.pdfs_purged and get_storage().exists(paper.storage_key))
+    return {
+        "session_id": sess.id,
+        "paper_id": paper.id,
+        "pdf_available": pdf_available,
+        "visual_assets": assets,
+    }
+
+
+@router.get("/sessions/{session_id}/papers/{paper_id}/visuals/{asset_id}/image")
+def render_paper_visual_asset_image(
+    session_id: str,
+    paper_id: int,
+    asset_id: str,
+    full_page: bool = Query(default=False),
+    dpi: int = Query(default=180, ge=72, le=260),
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """On-demand renders high-DPI cropped PNG (or full PDF page) for a Figure, Plot, Diagram, or Table."""
+    if not is_feature_enabled("visual_figures_tables_enabled", db):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Visual figure rendering is currently disabled.")
+    sess, paper = _get_session_paper_or_404(db, session_id, paper_id, current_user.id)
+    storage = get_storage()
+    if sess.pdfs_purged or not paper.storage_key or not storage.exists(paper.storage_key):
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="Raw PDF binary has been shredded or expired. Metadata captions and DOI links remain preserved.",
+        )
+
+    assets = _load_or_extract_paper_visuals(db, paper)
+    asset = next((a for a in assets if a.get("asset_id") == asset_id), None)
+    if not asset:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Visual asset not found.")
+
+    pdf_bytes = storage.get_bytes(paper.storage_key)
+    try:
+        png_bytes = render_pdf_visual_image(pdf_bytes, asset, full_page=full_page, dpi=dpi)
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to render visual: {exc}") from exc
+
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@router.get("/sessions/{session_id}/papers/{paper_id}/visuals/{asset_id}/table-data")
+def get_paper_visual_table_data(
+    session_id: str,
+    paper_id: int,
+    asset_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Extracts copyable Markdown, CSV, and cell rows for a PDF table visual asset."""
+    if not is_feature_enabled("visual_figures_tables_enabled", db):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Visual table extraction is currently disabled.")
+    sess, paper = _get_session_paper_or_404(db, session_id, paper_id, current_user.id)
+    storage = get_storage()
+    if sess.pdfs_purged or not paper.storage_key or not storage.exists(paper.storage_key):
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="Raw PDF binary has been shredded or expired.",
+        )
+
+    assets = _load_or_extract_paper_visuals(db, paper)
+    asset = next((a for a in assets if a.get("asset_id") == asset_id), None)
+    if not asset:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Table visual asset not found.")
+
+    pdf_bytes = storage.get_bytes(paper.storage_key)
+    return extract_pdf_table_data(pdf_bytes, asset)

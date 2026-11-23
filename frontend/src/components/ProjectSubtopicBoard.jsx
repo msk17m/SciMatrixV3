@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { ApiError, apiRequest } from "../api";
+import ThesisIntakeWorkbench from "./ThesisIntakeWorkbench";
 
 function parseMaybeJson(val, fallback) {
   if (val === null || val === undefined) return fallback;
@@ -15,14 +16,18 @@ function parseMaybeJson(val, fallback) {
 
 export default function ProjectSubtopicBoard({
   activeProjectId = null,
+  user = null,
+  platformConfig = null,
   onSelectSubtopicSession,
   onSearchSubtopicQuery,
   onOpenLibrary,
   onOpenBilling,
+  onUserUpdated,
   onClose,
 }) {
   const [projects, setProjects] = useState([]);
   const [selectedId, setSelectedId] = useState(activeProjectId || "");
+  const [boardView, setBoardView] = useState("intake"); // "intake" | "blueprint"
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState("");
   const [error, setError] = useState("");
@@ -67,7 +72,7 @@ export default function ProjectSubtopicBoard({
   useEffect(() => {
     if (!selectedId) return;
     const current = projects.find((p) => p.id === selectedId);
-    if (current && Array.isArray(current.sessions)) return;
+    if (current && Array.isArray(current.sessions) && Array.isArray(current.library_papers)) return;
     let cancelled = false;
     apiRequest(`/api/projects/${encodeURIComponent(selectedId)}`)
       .then((detail) => {
@@ -454,8 +459,44 @@ export default function ProjectSubtopicBoard({
                     </div>
                   </div>
 
+                  {/* Sub-View Tabs + AI Workflow Actions */}
+                  <div className="project-actions-toolbar" style={{ marginBottom: "8px" }}>
+                    <div className="rail-segmented-tabs" style={{ width: "auto" }}>
+                      <button
+                        type="button"
+                        className={`rail-seg-btn ${boardView === "intake" ? "active" : ""}`}
+                        onClick={() => setBoardView("intake")}
+                      >
+                        ✦ One-Input Intake &amp; AI Allocator
+                      </button>
+                      <button
+                        type="button"
+                        className={`rail-seg-btn ${boardView === "blueprint" ? "active" : ""}`}
+                        onClick={() => setBoardView("blueprint")}
+                      >
+                        Chapters &amp; Meta-Synthesis
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {boardView === "intake" && (
+                  <ThesisIntakeWorkbench
+                    project={selectedProject}
+                    user={user}
+                    platformConfig={platformConfig}
+                    onProjectUpdated={upsertProjectInState}
+                    onSelectSubtopicSession={onSelectSubtopicSession}
+                    onUserUpdated={onUserUpdated}
+                    onOpenBilling={onOpenBilling}
+                    onClose={onClose}
+                  />
+                )}
+
+                {boardView === "blueprint" && (
+                <>
                   {/* AI Workflow Actions */}
-                  <div className="project-actions-toolbar">
+                  <div className="project-actions-toolbar" style={{ paddingTop: 0, borderTop: "none" }}>
                     <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
                       <label style={{ fontSize: "0.73rem", color: "var(--text-muted)", fontWeight: 600 }}>
                         Buckets:
@@ -503,7 +544,6 @@ export default function ProjectSubtopicBoard({
                         : "Run Cross-Sub-Topic Meta-Synthesis"}
                     </button>
                   </div>
-                </div>
 
                 {/* Add Custom Sub-Topic Row */}
                 <form style={{ display: "flex", gap: "8px" }} onSubmit={handleAddCustomBucket}>
@@ -697,6 +737,8 @@ export default function ProjectSubtopicBoard({
                       </div>
                     )}
                   </div>
+                )}
+                </>
                 )}
               </div>
             )}

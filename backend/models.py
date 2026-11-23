@@ -306,6 +306,8 @@ class ResearchProjectModel(Base):
     subtopics_json = Column(Text, nullable=True)  # Ordered list of flexible 1..N sub-topic buckets
     meta_synthesis_json = Column(Text, nullable=True)  # Cross-sub-topic chapter synthesis JSON
     prisma_stats_json = Column(Text, nullable=True)  # PRISMA 2020 screening counters
+    batch_job_json = Column(Text, nullable=True)  # Multi-section batch execution progress state
+    ai_allocations_used = Column(Integer, nullable=False, default=0)  # Tracks 1st-free AI allocation per project
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
 
@@ -405,6 +407,7 @@ class PaperModel(Base):
     extraction_status = Column(String(24), nullable=False, default="pending")  # pending | done | failed
     extraction_error = Column(Text, nullable=True)
     page_texts_json = deferred(Column(Text, nullable=True))
+    visual_assets_json = deferred(Column(Text, nullable=True))  # Detected PDF Figures, Diagrams, Plots & Tables manifest
     matrix_json = Column(Text, nullable=True)
     upload_order = Column(Integer, nullable=False, default=1)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
@@ -439,6 +442,8 @@ class LibraryPaperModel(Base):
     file_sha256 = Column(String(64), nullable=True, index=True)
     is_confidential = Column(Boolean, nullable=False, default=False)
     matrix_json = Column(Text, nullable=True)
+    visual_assets_json = deferred(Column(Text, nullable=True))
+    citation_count = Column(Integer, nullable=True)
     tags_json = Column(Text, nullable=True)
     source_session_id = Column(String(64), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
@@ -882,3 +887,39 @@ class StudentIdVerificationOutput(BaseModel):
     valid_academic_year: Optional[str] = None
     confidence: float = 0.0
     reason: str
+
+
+class ThesisSectionBucketOutput(BaseModel):
+    subtopic_title: str
+    section_order: int = 1
+    scope_summary: str = ""
+    rationale: str = ""
+    core_paper_indices: List[int] = Field(default_factory=list)
+    supporting_paper_indices: List[int] = Field(default_factory=list)
+    search_queries: List[str] = Field(default_factory=list)
+
+
+class ThesisSectionAllocationOutput(BaseModel):
+    overarching_topic: str
+    sections: List[ThesisSectionBucketOutput]
+
+
+class BatchPaperAssignmentItem(BaseModel):
+    paper_index: int
+    section_index: int
+    relevance_score: float = 1.0
+
+
+class BatchPaperAssignmentOutput(BaseModel):
+    assignments: List[BatchPaperAssignmentItem]
+
+
+class PlatformConfigModel(Base):
+    """Dynamic server-authoritative pricing, feature flags, and quota overrides managed by Admins."""
+
+    __tablename__ = "platform_config"
+
+    key = Column(String(96), primary_key=True)
+    value_json = Column(Text, nullable=False)
+    updated_by = Column(String(64), nullable=True)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)

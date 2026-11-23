@@ -4764,3 +4764,278 @@
   .text-muted { color: var(--text-muted); }
   .font-semibold { font-weight: 600; }
 }
+
+/* =========================================================================
+   PDF VISUAL CHIPS, LIGHTBOX MODAL, MULTI-SECTION INTAKE & ADMIN CONFIG
+   ========================================================================= */
+.visual-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.visual-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  border: 1px solid var(--border-light);
+  background: var(--bg-subtle);
+  color: var(--text-main);
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.visual-chip:hover,
+.visual-chip.active {
+  transform: translateY(-1px);
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.visual-chip.diagram {
+  border-color: color-mix(in srgb, var(--purple) 35%, transparent);
+  background: var(--purple-soft);
+  color: var(--purple);
+}
+
+.visual-chip.plot,
+.visual-chip.figure {
+  border-color: color-mix(in srgb, var(--primary) 35%, transparent);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.visual-chip.table {
+  border-color: var(--emerald-border);
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+
+.visual-chip.static {
+  cursor: default;
+}
+
+.visual-chip-pg {
+  opacity: 0.72;
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+}
+
+.visual-modal-card {
+  width: min(980px, 96vw);
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.visual-modal-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.visual-caption-bar {
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
+.visual-viewport {
+  flex: 1;
+  min-height: 260px;
+  max-height: 55vh;
+  overflow: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-light);
+  background: color-mix(in srgb, var(--bg-subtle) 80%, #000000 4%);
+}
+
+.visual-fallback-card {
+  text-align: center;
+  padding: 28px 18px;
+}
+
+.visual-filmstrip-wrap {
+  border-top: 1px solid var(--border-light);
+  padding-top: 10px;
+}
+
+.visual-filmstrip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 76px;
+  overflow-y: auto;
+}
+
+.thesis-dropzone {
+  border: 2px dashed var(--border-strong);
+  border-radius: 12px;
+  padding: 20px 16px;
+  text-align: center;
+  cursor: pointer;
+  background: var(--bg-subtle);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.thesis-dropzone.drag-active,
+.thesis-dropzone:hover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.section-alloc-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-light);
+  border-radius: 12px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.section-paper-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 230px;
+  overflow-y: auto;
+}
+
+.section-paper-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-subtle);
+}
+
+.section-paper-row.supporting {
+  opacity: 0.85;
+}
+
+.section-paper-title {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pdf-status-pill {
+  font-size: 0.65rem;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-light);
+}
+
+.pdf-status-pill.local {
+  color: var(--emerald);
+  background: var(--emerald-soft);
+  border-color: var(--emerald-border);
+}
+
+.pdf-status-pill.oa {
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.pdf-status-pill.missing {
+  color: var(--amber);
+  background: var(--amber-soft);
+}
+
+.inline-attach-pdf {
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: var(--primary);
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.mini-select {
+  font-size: 0.69rem;
+  padding: 2px 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-card);
+  color: var(--text-main);
+}
+
+.admin-pkg-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 12px;
+}
+
+.admin-pkg-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-light);
+  border-radius: 12px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.admin-toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.margin-pill {
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.margin-pill.ok {
+  color: var(--emerald);
+  background: var(--emerald-soft);
+}
+
+.margin-pill.warn {
+  color: var(--amber);
+  background: var(--amber-soft);
+}
+
+.announcement-strip {
+  background: var(--primary-soft);
+  border: 1px solid color-mix(in srgb, var(--primary) 30%, transparent);
+  color: var(--primary);
+  padding: 8px 14px;
+  border-radius: 10px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-align: center;
+}
