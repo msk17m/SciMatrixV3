@@ -26,7 +26,7 @@ from backend.services.paper_search_service import compute_citation_snowballing, 
 from backend.services.pdf_service import process_and_trim_pdf_bytes
 from backend.services.prisma_service import normalize_prisma_stats
 from backend.services.retrieval_index_service import index_library_paper_passages
-from backend.services.url_import_service import fetch_academic_pdf_url
+from backend.services.url_import_service import resolve_and_fetch_oa_paper_pdf
 
 router = APIRouter(prefix="/api/search", tags=["search"])
 
@@ -330,11 +330,22 @@ async def triage_search_results(
                 if len(existing_papers) + len(imported_paper_ids) >= max_allowed:
                     warnings.append(f"{dec.title}: session cap ({max_allowed}) reached; saved to Library.")
                     continue
-                target_url = dec.pdf_url or (f"arxiv:{dec.arxiv_id}" if dec.arxiv_id else None)
-                if target_url:
+                if dec.pdf_url or dec.arxiv_id:
                     try:
-                        fname, pdf_bytes, final_url = await fetch_academic_pdf_url(
-                            target_url, max_mb=config.MAX_FILE_SIZE_MB
+                        fname, pdf_bytes, final_url = await resolve_and_fetch_oa_paper_pdf(
+                            pdf_url=dec.pdf_url,
+                            doi=dec.doi,
+                            arxiv_id=dec.arxiv_id,
+                            tags=dec.tags,
+                            meta={
+                                "title": dec.title,
+                                "authors": dec.authors or [],
+                                "year": dec.publication_year or dec.year,
+                                "venue": dec.venue,
+                                "doi": dec.doi,
+                                "abstract": dec.abstract,
+                            },
+                            max_mb=config.MAX_FILE_SIZE_MB,
                         )
                         pdf_info = process_and_trim_pdf_bytes(pdf_bytes)
                         if pdf_info["file_sha256"] in existing_hashes:

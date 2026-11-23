@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from backend.models import SearchCacheModel, utcnow
 from backend.services.gemini_service import get_ai_provider
+from backend.services.url_import_service import normalize_pmcid
 
 logger = logging.getLogger("scimatrix.search")
 
@@ -120,17 +121,22 @@ def _parse_openalex_work(work: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     oa_info = work.get("open_access") or {}
     ids_obj = work.get("ids") or {}
 
-    # Prefer direct PDF URLs across best_oa_location, primary_location, and secondary locations
-    direct_pdf_url = (best_oa.get("pdf_url") or primary_loc.get("pdf_url") or "").strip() or None
-    if not direct_pdf_url:
-        for loc in work.get("locations") or []:
-            if isinstance(loc, dict) and loc.get("pdf_url"):
-                direct_pdf_url = str(loc["pdf_url"]).strip()
-                break
+    # Prefer direct non-WAF PDF URLs across best_oa_location, primary_location, and secondary locations
+    cand_urls: List[str] = []
+    for loc in [best_oa, primary_loc, *(work.get("locations") or [])]:
+        if isinstance(loc, dict) and loc.get("pdf_url"):
+            u = str(loc["pdf_url"]).strip()
+            if u.startswith("http://"):
+                u = "https://" + u[len("http://"):]
+            if u not in cand_urls:
+                cand_urls.append(u)
+
+    non_waf_urls = [u for u in cand_urls if "pmc.ncbi.nlm.nih.gov/articles/" not in u.lower()]
+    direct_pdf_url = non_waf_urls[0] if non_waf_urls else (cand_urls[0] if cand_urls else None)
     if not direct_pdf_url and ids_obj.get("pmcid"):
-        pmcid_clean = str(ids_obj["pmcid"]).strip().rsplit("/", 1)[-1]
-        if pmcid_clean.upper().startswith("PMC"):
-            direct_pdf_url = f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid_clean}/pdf/"
+        pmcid_norm = normalize_pmcid(ids_obj.get("pmcid"))
+        if pmcid_norm:
+            direct_pdf_url = f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid_norm}/pdf/"
 
     oa_landing_url = (oa_info.get("oa_url") or best_oa.get("landing_page_url") or primary_loc.get("landing_page_url") or "").strip() or None
     pdf_url = direct_pdf_url or oa_landing_url

@@ -30,7 +30,7 @@ from backend.services.platform_config_service import get_quota_limit, is_feature
 from backend.services.storage_service import get_storage, shred_session_pdfs_now
 from backend.services.url_import_service import (
     build_academic_fallback_pdf_bytes,
-    fetch_academic_pdf_url,
+    resolve_and_fetch_oa_paper_pdf,
 )
 
 router = APIRouter(prefix="/api", tags=["sessions"])
@@ -410,7 +410,19 @@ async def import_paper_from_url(
         )
 
     try:
-        fname, pdf_bytes, final_url = await fetch_academic_pdf_url(req.url, max_mb=config.MAX_FILE_SIZE_MB)
+        fname, pdf_bytes, final_url = await resolve_and_fetch_oa_paper_pdf(
+            pdf_url=req.url,
+            doi=req.doi,
+            meta={
+                "title": req.title,
+                "authors": req.authors or [],
+                "year": req.year,
+                "venue": req.venue,
+                "doi": req.doi,
+                "abstract": req.abstract,
+            },
+            max_mb=config.MAX_FILE_SIZE_MB,
+        )
         pdf_info = process_and_trim_pdf_bytes(pdf_bytes)
     except ValueError as exc:
         if req.title and (req.abstract or req.tldr or req.doi):

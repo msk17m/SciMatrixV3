@@ -337,6 +337,12 @@ export async function uploadProjectBulkFiles(
   });
 }
 
+export async function refreshProjectOaLinks(projectId) {
+  return apiRequest(`/api/projects/${encodeURIComponent(projectId)}/refresh-oa-links`, {
+    method: "POST",
+  });
+}
+
 export async function aiAllocateProjectSections(projectId, payload = {}) {
   return apiRequest(`/api/projects/${encodeURIComponent(projectId)}/ai-allocate-sections`, {
     method: "POST",

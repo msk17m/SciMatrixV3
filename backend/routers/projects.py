@@ -51,7 +51,10 @@ from backend.services.spreadsheet_import_service import parse_excel_or_csv_refer
 from backend.services.storage_service import get_storage
 from backend.services.url_import_service import (
     build_academic_fallback_pdf_bytes,
+    extract_pmcid_from_url_or_tags,
     fetch_academic_pdf_url,
+    is_likely_direct_oa_pdf_url,
+    resolve_and_fetch_oa_paper_pdf,
 )
 
 logger = logging.getLogger("scimatrix.projects")
@@ -117,8 +120,17 @@ def _library_pdf_storage_key(user_id: str, file_sha256: str) -> str:
     return f"library/{user_id}/{file_sha256}.pdf"
 
 
+def _paper_has_oa_source(lp: LibraryPaperModel) -> bool:
+    tags = _safe_json_loads(lp.tags_json, [])
+    return bool(
+        lp.arxiv_id
+        or is_likely_direct_oa_pdf_url(lp.pdf_url)
+        or extract_pmcid_from_url_or_tags(lp.pdf_url, tags)
+    )
+
+
 def _serialize_compact_library_paper(lp: LibraryPaperModel) -> Dict[str, Any]:
-    pdf_status = "local" if lp.file_sha256 else ("oa" if (lp.pdf_url or lp.arxiv_id) else "missing")
+    pdf_status = "local" if lp.file_sha256 else ("oa" if _paper_has_oa_source(lp) else "missing")
     return {
         "id": lp.id,
         "cite_key": lp.cite_key,
@@ -215,8 +227,8 @@ def _serialize_project(
         out["readiness_summary"] = {
             "total": len(lib_rows),
             "local_pdf": sum(1 for lp in lib_rows if lp.file_sha256),
-            "oa_pdf": sum(1 for lp in lib_rows if not lp.file_sha256 and (lp.pdf_url or lp.arxiv_id)),
-            "needs_pdf": sum(1 for lp in lib_rows if not lp.file_sha256 and not lp.pdf_url and not lp.arxiv_id),
+            "oa_pdf": sum(1 for lp in lib_rows if not lp.file_sha256 and _paper_has_oa_source(lp)),
+            "needs_pdf": sum(1 for lp in lib_rows if not lp.file_sha256 and not _paper_has_oa_source(lp)),
         }
         ms_rows = (
             db.query(ManuscriptModel)
@@ -730,8 +742,16 @@ async def bulk_ingest_project_sources(
                 existing.project_id = proj.id
             if entry.get("abstract") and not existing.abstract:
                 existing.abstract = entry["abstract"]
+            if existing.pdf_url and not is_likely_direct_oa_pdf_url(existing.pdf_url):
+                existing.pdf_url = None
             if entry.get("pdf_url") and not existing.pdf_url:
                 existing.pdf_url = entry["pdf_url"][:512]
+            if entry.get("tags"):
+                merged_tags = list(_safe_json_loads(existing.tags_json, []))
+                for tg in entry["tags"]:
+                    if tg and tg not in merged_tags:
+                        merged_tags.append(tg)
+                existing.tags_json = json.dumps(merged_tags, ensure_ascii=False)
             if entry.get("citation_count") is not None and existing.citation_count is None:
                 existing.citation_count = int(entry["citation_count"])
             skipped_duplicates += 1
@@ -877,6 +897,117 @@ async def bulk_ingest_project_sources(
     }
 
 
+async def _refresh_project_library_oa_links(
+    db: Session,
+    proj: ResearchProjectModel,
+    user_id: str,
+) -> Dict[str, int]:
+    """
+    Cleans bogus non-PDF web landing URLs (e.g., consensus.app) on non-local project papers
+    and re-queries OpenAlex in batches to populate real OA PDF URLs and PMCIDs.
+    """
+    rows = (
+        db.query(LibraryPaperModel)
+        .filter(
+            LibraryPaperModel.project_id == proj.id,
+            LibraryPaperModel.user_id == user_id,
+            LibraryPaperModel.file_sha256.is_(None),
+        )
+        .all()
+    )
+    if not rows:
+        return {"doi_batches_queried": 0, "abstracts_filled": 0, "oa_pdfs_filled": 0, "pmc_ids_filled": 0, "cleared_invalid_urls": 0}
+
+    row_by_id: Dict[str, LibraryPaperModel] = {}
+    batch_entries: List[Dict[str, Any]] = []
+    cleared_conf = 0
+    for lp in rows:
+        if lp.pdf_url and not is_likely_direct_oa_pdf_url(lp.pdf_url):
+            lp.pdf_url = None
+            cleared_conf += 1
+        if lp.is_confidential:
+            continue
+        row_by_id[lp.id] = lp
+        batch_entries.append({
+            "_lp_id": lp.id,
+            "doi": lp.doi,
+            "title": lp.title,
+            "abstract": lp.abstract,
+            "pdf_url": lp.pdf_url,
+            "citation_count": lp.citation_count,
+            "openalex_id": lp.openalex_id,
+            "venue": lp.venue,
+            "publication_year": lp.publication_year,
+            "tags": _safe_json_loads(lp.tags_json, []),
+        })
+
+    stats = {"doi_batches_queried": 0, "abstracts_filled": 0, "oa_pdfs_filled": 0, "pmc_ids_filled": 0, "cleared_invalid_urls": cleared_conf}
+    if batch_entries:
+        enriched, estats = await enrich_references_batch(batch_entries, max_title_lookups=15)
+        for k, v in estats.items():
+            stats[k] = stats.get(k, 0) + v
+        for e in enriched:
+            lp = row_by_id.get(e["_lp_id"])
+            if not lp:
+                continue
+            if e.get("pdf_url") and not lp.pdf_url:
+                lp.pdf_url = e["pdf_url"][:512]
+            if e.get("abstract") and not lp.abstract:
+                lp.abstract = e["abstract"]
+            if e.get("citation_count") is not None and lp.citation_count is None:
+                lp.citation_count = int(e["citation_count"])
+            if e.get("openalex_id") and not lp.openalex_id:
+                lp.openalex_id = e["openalex_id"][:128]
+            if e.get("venue") and not lp.venue:
+                lp.venue = e["venue"][:300]
+            if e.get("publication_year") and not lp.publication_year:
+                lp.publication_year = int(e["publication_year"])
+            if e.get("tags"):
+                lp.tags_json = json.dumps(e["tags"], ensure_ascii=False)
+
+    # Refresh per-bucket readiness counts so Section cards reflect true OA vs Needs PDF immediately
+    all_lib = {
+        r.id: r
+        for r in db.query(LibraryPaperModel)
+        .filter(LibraryPaperModel.project_id == proj.id, LibraryPaperModel.user_id == user_id)
+        .all()
+    }
+    subtopics = _safe_json_loads(proj.subtopics_json, [])
+    if isinstance(subtopics, list) and subtopics:
+        for b in subtopics:
+            cids = list(b.get("core_paper_ids") or b.get("paper_ids") or [])
+            clps = [all_lib[cid] for cid in cids if cid in all_lib]
+            b["readiness"] = {
+                "local_pdf": sum(1 for lp in clps if lp.file_sha256),
+                "oa_pdf": sum(1 for lp in clps if not lp.file_sha256 and _paper_has_oa_source(lp)),
+                "needs_pdf": sum(1 for lp in clps if not lp.file_sha256 and not _paper_has_oa_source(lp)),
+            }
+        proj.subtopics_json = json.dumps(subtopics, ensure_ascii=False)
+
+    db.flush()
+    return stats
+
+
+@router.post("/{project_id}/refresh-oa-links")
+async def refresh_project_oa_links(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Cleans non-PDF web links and refreshes verified OA PDF URLs + NIH PMC full-text IDs for project papers."""
+    rate_limiter.check("project_refresh_oa", current_user.id, limit=15, window_seconds=60)
+    proj = get_owned_project_or_404(db, project_id, current_user.id)
+    stats = await _refresh_project_library_oa_links(db, proj, current_user.id)
+    db.commit()
+    db.refresh(proj)
+    return {
+        "ok": True,
+        "project_id": proj.id,
+        "stats": stats,
+        "project": _serialize_project(db, proj, include_details=True),
+    }
+
+
 @router.post("/{project_id}/ai-allocate-sections")
 async def ai_allocate_project_sections(
     project_id: str,
@@ -952,7 +1083,7 @@ async def ai_allocate_project_sections(
             "tags": tags,
             "section_hint": sec_hint,
             "has_local_pdf": bool(lp.file_sha256),
-            "has_oa_pdf": bool(lp.pdf_url or lp.arxiv_id),
+            "has_oa_pdf": _paper_has_oa_source(lp),
             "citation_count": getattr(lp, "citation_count", None) or 0,
         })
 
@@ -990,8 +1121,8 @@ async def ai_allocate_project_sections(
         title_str = str(sec.get("subtopic_title") or f"Section {idx}").strip()
         readiness = {
             "local_pdf": sum(1 for lp in core_lps if lp.file_sha256),
-            "oa_pdf": sum(1 for lp in core_lps if not lp.file_sha256 and (lp.pdf_url or lp.arxiv_id)),
-            "needs_pdf": sum(1 for lp in core_lps if not lp.file_sha256 and not lp.pdf_url and not lp.arxiv_id),
+            "oa_pdf": sum(1 for lp in core_lps if not lp.file_sha256 and _paper_has_oa_source(lp)),
+            "needs_pdf": sum(1 for lp in core_lps if not lp.file_sha256 and not _paper_has_oa_source(lp)),
         }
         stored_sections.append({
             "bucket_id": f"section_{idx}_{uuid.uuid4().hex[:6]}",
@@ -1096,7 +1227,46 @@ async def _materialize_bucket_session(
     existing_shas = {p.file_sha256 for p in existing_papers}
     next_order = (max((p.upload_order for p in existing_papers), default=0)) + 1
 
-    # Pre-fetch any remote OA PDFs concurrently before sequential DB writes
+    # Upgrade any legacy non-PDF landing URLs (e.g. consensus.app) via OpenAlex before fetching
+    if not is_confidential:
+        stale_lps: List[LibraryPaperModel] = []
+        stale_entries: List[Dict[str, Any]] = []
+        for cid in core_ids:
+            lp = lib_map.get(cid)
+            if not lp or lp.file_sha256 or lp.is_confidential:
+                continue
+            if lp.pdf_url and not is_likely_direct_oa_pdf_url(lp.pdf_url):
+                lp.pdf_url = None
+            if lp.doi and not _paper_has_oa_source(lp):
+                stale_lps.append(lp)
+                stale_entries.append({
+                    "_lp_id": lp.id,
+                    "doi": lp.doi,
+                    "title": lp.title,
+                    "abstract": lp.abstract,
+                    "pdf_url": lp.pdf_url,
+                    "citation_count": lp.citation_count,
+                    "openalex_id": lp.openalex_id,
+                    "venue": lp.venue,
+                    "publication_year": lp.publication_year,
+                    "tags": _safe_json_loads(lp.tags_json, []),
+                })
+        if stale_entries:
+            enriched_stale, _ = await enrich_references_batch(stale_entries, max_title_lookups=0)
+            by_id_stale = {lp.id: lp for lp in stale_lps}
+            for e in enriched_stale:
+                lp = by_id_stale.get(e["_lp_id"])
+                if not lp:
+                    continue
+                if e.get("pdf_url") and not lp.pdf_url:
+                    lp.pdf_url = e["pdf_url"][:512]
+                if e.get("abstract") and not lp.abstract:
+                    lp.abstract = e["abstract"]
+                if e.get("tags"):
+                    lp.tags_json = json.dumps(e["tags"], ensure_ascii=False)
+            db.flush()
+
+    # Pre-fetch any remote OA PDFs (or NIH BioC PMC full texts) concurrently before sequential DB writes
     oa_candidates: List[LibraryPaperModel] = []
     for cid in core_ids:
         lp = lib_map.get(cid)
@@ -1105,7 +1275,7 @@ async def _materialize_bucket_session(
         lib_key = _library_pdf_storage_key(user.id, lp.file_sha256) if lp.file_sha256 else None
         if lib_key and storage.exists(lib_key):
             continue
-        if lp.pdf_url or lp.arxiv_id:
+        if _paper_has_oa_source(lp):
             oa_candidates.append(lp)
 
     oa_results: Dict[str, Dict[str, Any]] = {}
@@ -1114,10 +1284,23 @@ async def _materialize_bucket_session(
         sem = asyncio.Semaphore(4)
 
         async def _fetch_oa(lp_item: LibraryPaperModel) -> None:
-            target = lp_item.pdf_url or f"arxiv:{lp_item.arxiv_id}"
             async with sem:
                 try:
-                    dl_name, pdf_bytes, final_url = await fetch_academic_pdf_url(target, max_mb=config.MAX_FILE_SIZE_MB)
+                    dl_name, pdf_bytes, final_url = await resolve_and_fetch_oa_paper_pdf(
+                        pdf_url=lp_item.pdf_url,
+                        doi=lp_item.doi,
+                        arxiv_id=lp_item.arxiv_id,
+                        tags=_safe_json_loads(lp_item.tags_json, []),
+                        meta={
+                            "title": lp_item.title,
+                            "authors": _safe_json_loads(lp_item.authors_json, []),
+                            "year": lp_item.publication_year,
+                            "venue": lp_item.venue,
+                            "doi": lp_item.doi,
+                            "abstract": lp_item.abstract,
+                        },
+                        max_mb=config.MAX_FILE_SIZE_MB,
+                    )
                     info = process_and_trim_pdf_bytes(pdf_bytes)
                     oa_results[lp_item.id] = {
                         "filename": dl_name,

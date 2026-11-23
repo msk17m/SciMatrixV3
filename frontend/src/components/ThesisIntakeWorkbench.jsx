@@ -6,6 +6,7 @@ import {
   attachPdfToSectionPaper,
   getProjectBatchStatus,
   materializeProjectSection,
+  refreshProjectOaLinks,
   runProjectBatchMatrices,
   uploadProjectBulkFiles,
 } from "../api";
@@ -44,6 +45,7 @@ export default function ThesisIntakeWorkbench({
   const [materializingId, setMaterializingId] = useState("");
   const [attachingPaperId, setAttachingPaperId] = useState("");
   const [launchingBatch, setLaunchingBatch] = useState(false);
+  const [refreshingOa, setRefreshingOa] = useState(false);
   const [batchJob, setBatchJob] = useState(project?.batch_job || null);
 
   const [error, setError] = useState("");
@@ -127,6 +129,27 @@ export default function ThesisIntakeWorkbench({
     } finally {
       setFilesUploading(false);
       setUploadingCount(0);
+    }
+  };
+
+  const handleRefreshOaLinks = async () => {
+    if (!project?.id || refreshingOa) return;
+    setError("");
+    setInfoMsg("");
+    setRefreshingOa(true);
+    try {
+      const res = await refreshProjectOaLinks(project.id);
+      if (res?.project && onProjectUpdated) {
+        onProjectUpdated(res.project);
+      }
+      const r = res?.project?.readiness_summary || {};
+      setInfoMsg(
+        `Resolved ${r.oa_pdf || 0} Open-Access PDFs / NIH PMC full-text papers · ${r.needs_pdf || 0} still need local PDF upload.`
+      );
+    } catch (err) {
+      setError(err.message || "Failed to resolve Open-Access PDF links.");
+    } finally {
+      setRefreshingOa(false);
     }
   };
 
@@ -359,12 +382,24 @@ export default function ThesisIntakeWorkbench({
               Drop PDFs + Excel/CSV Reference Sheets + .ris + .bib Together
             </h4>
           </div>
-          <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }}>
             <span className="meta-chip">{readiness.total} Unique Papers</span>
             <span className="meta-chip risk-low">{readiness.local_pdf} Local PDFs</span>
             <span className="meta-chip">{readiness.oa_pdf} OA Auto-Fetch</span>
             {readiness.needs_pdf > 0 && (
               <span className="meta-chip risk-medium">{readiness.needs_pdf} Needs PDF</span>
+            )}
+            {readiness.total > readiness.local_pdf && (
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ padding: "3px 10px", fontSize: "0.72rem" }}
+                disabled={refreshingOa}
+                onClick={handleRefreshOaLinks}
+                title="Clean non-PDF landing links and resolve verified Open-Access PDFs + NIH PMC full-text sources"
+              >
+                {refreshingOa ? "Resolving OA..." : "🔄 Resolve OA PDFs"}
+              </button>
             )}
           </div>
         </div>

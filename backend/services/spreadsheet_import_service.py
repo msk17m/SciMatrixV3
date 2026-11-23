@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 import openpyxl
 
 from backend.services.citation_service import generate_cite_key
+from backend.services.url_import_service import is_likely_direct_oa_pdf_url
 
 _COLUMN_SYNONYMS: Dict[str, tuple[str, ...]] = {
     "title": (
@@ -65,11 +66,18 @@ _COLUMN_SYNONYMS: Dict[str, tuple[str, ...]] = {
     "pdf_url": (
         "pdf_url",
         "pdf",
-        "url",
-        "link",
         "full_text_url",
         "oa_url",
         "open_access_url",
+        "pdf_link",
+    ),
+    "landing_url": (
+        "url",
+        "link",
+        "paper_url",
+        "web_url",
+        "article_url",
+        "consensus_url",
     ),
     "tags": (
         "tags",
@@ -219,16 +227,24 @@ def _rows_to_entries(raw_headers: List[Any], data_rows: List[List[Any]]) -> Dict
         year = _parse_year(_cell(row, "publication_year"))
         venue = str(_cell(row, "venue") or "").strip()[:300] or None
         abstract = str(_cell(row, "abstract") or "").strip() or None
-        pdf_url = str(_cell(row, "pdf_url") or "").strip()[:512] or None
-        if pdf_url and not pdf_url.lower().startswith(("http://", "https://")):
-            # Try DOI/arXiv inference if URL column holds bare identifier
+        raw_pdf = str(_cell(row, "pdf_url") or "").strip()[:512]
+        raw_land = str(_cell(row, "landing_url") or "").strip()[:512]
+        if raw_land and not doi:
+            doi = _clean_doi(raw_land)
+        if raw_pdf and not raw_pdf.lower().startswith(("http://", "https://")):
             if not doi:
-                doi = _clean_doi(pdf_url)
-            pdf_url = None
+                doi = _clean_doi(raw_pdf)
+            raw_pdf = ""
+
+        cand_pdf = raw_pdf or raw_land
+        if cand_pdf.lower().startswith("http://"):
+            cand_pdf = "https://" + cand_pdf[len("http://"):]
+        pdf_url = cand_pdf if is_likely_direct_oa_pdf_url(cand_pdf) else None
 
         raw_arxiv = str(_cell(row, "arxiv_id") or "").strip()
+        arxiv_src = raw_pdf or raw_land
         arxiv_m = _ARXIV_RE.search(raw_arxiv) if raw_arxiv else (
-            _ARXIV_RE.search(pdf_url) if pdf_url and "arxiv.org" in pdf_url.lower() else None
+            _ARXIV_RE.search(arxiv_src) if arxiv_src and "arxiv.org" in arxiv_src.lower() else None
         )
         arxiv_id = arxiv_m.group(1) if arxiv_m else None
 

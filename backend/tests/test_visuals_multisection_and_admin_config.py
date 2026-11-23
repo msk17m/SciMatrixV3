@@ -10,7 +10,7 @@ import pymupdf
 
 from backend import config
 from backend.database import SessionLocal
-from backend.models import ResearchProjectModel, UserModel
+from backend.models import LibraryPaperModel, ResearchProjectModel, UserModel
 from backend.services.pdf_visual_service import (
     extract_pdf_table_data,
     extract_pdf_visual_manifest,
@@ -18,6 +18,11 @@ from backend.services.pdf_visual_service import (
 )
 from backend.services.platform_config_service import reset_platform_config
 from backend.services.spreadsheet_import_service import parse_excel_or_csv_references
+from backend.services.url_import_service import (
+    extract_pmcid_from_url_or_tags,
+    is_likely_direct_oa_pdf_url,
+    normalize_pmcid,
+)
 
 
 def _make_visual_academic_pdf_bytes(
@@ -376,3 +381,74 @@ def test_admin_dynamic_pricing_and_feature_flags_flow(client: TestClient):
     pub_after = client.get("/api/config/public").json()
     assert pub_after["student_discount_percent"] == config.STUDENT_DISCOUNT_PERCENT
     assert pub_after["feature_flags"]["visual_figures_tables_enabled"] is True
+
+
+def test_spreadsheet_rejects_consensus_urls_and_refresh_oa_links(client: TestClient):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Article Title", "Authors", "Publication Year", "DOI", "URL", "Abstract"])
+    ws.append([
+        "Consensus Landing Paper",
+        "Doe J",
+        2024,
+        "10.1038/mtna.2012.28",
+        "https://consensus.app/papers/details/w:034842df-6a34-43e9-8679-86fcb268a83f/",
+        "Microfluidic synthesis abstract.",
+    ])
+    ws.append([
+        "Direct arXiv PDF Paper",
+        "Rao K",
+        2025,
+        "",
+        "https://arxiv.org/pdf/2501.00001.pdf",
+        "Direct OA abstract.",
+    ])
+    buf = io.BytesIO()
+    wb.save(buf)
+    wb.close()
+
+    parsed = parse_excel_or_csv_references(buf.getvalue(), "consensus_export.xlsx")
+    assert len(parsed["entries"]) == 2
+    assert parsed["entries"][0]["pdf_url"] is None
+    assert parsed["entries"][1]["pdf_url"] == "https://arxiv.org/pdf/2501.00001.pdf"
+
+    assert normalize_pmcid("https://www.ncbi.nlm.nih.gov/pmc/articles/12977982") == "PMC12977982"
+    assert extract_pmcid_from_url_or_tags(None, ["pmcid:10197923"]) == "PMC10197923"
+    assert is_likely_direct_oa_pdf_url("https://consensus.app/papers/details/w:123") is False
+    assert is_likely_direct_oa_pdf_url("https://www.nature.com/articles/s41467-020-16248-y.pdf") is True
+
+    user = _create_user_and_token(client, "oa_cleaner@university.edu", credits=3)
+    proj_resp = client.post(
+        "/api/projects",
+        headers=user["headers"],
+        json={"title": "OA Cleanup Test", "overarching_topic": "LNP OA Cleanup"},
+    )
+    assert proj_resp.status_code == 201
+    proj_id = proj_resp.json()["id"]
+
+    db = SessionLocal()
+    try:
+        db.add(
+            LibraryPaperModel(
+                id="stale-consensus-paper-1",
+                user_id=user["id"],
+                project_id=proj_id,
+                tier="tier3_metadata",
+                cite_key="doe2024stale",
+                title="Stale Consensus Link Study",
+                doi="10.1016/s0005-2736(00)00343-6",
+                pdf_url="https://consensus.app/papers/details/w:abc123/",
+                abstract="Valid abstract.",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    ref = client.post(f"/api/projects/{proj_id}/refresh-oa-links", headers=user["headers"])
+    assert ref.status_code == 200, ref.text
+    body = ref.json()
+    assert body["stats"]["cleared_invalid_urls"] >= 1
+    assert body["project"]["readiness_summary"]["oa_pdf"] == 0
+    assert body["project"]["readiness_summary"]["needs_pdf"] == 1
+    assert body["project"]["library_papers"][0]["pdf_status"] == "missing"
