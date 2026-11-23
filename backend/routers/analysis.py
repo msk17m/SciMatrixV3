@@ -281,6 +281,7 @@ def serialize_session_results(session_obj: SessionModel) -> Dict[str, Any]:
     total_appendices_kept = 0
 
     storage = get_storage()
+    visual_updates: Dict[int, str] = {}
     for p in session_obj.papers:
         m = json.loads(p.matrix_json) if p.matrix_json else None
         if m:
@@ -312,7 +313,9 @@ def serialize_session_results(session_obj: SessionModel) -> Dict[str, Any]:
                 raw_pdf = storage.get_bytes(p.storage_key)
                 pt_vis = json.loads(p.page_texts_json) if p.page_texts_json else {}
                 visual_assets = extract_pdf_visual_manifest(raw_pdf, pt_vis, m)
-                p.visual_assets_json = json.dumps(visual_assets, ensure_ascii=False)
+                vis_str = json.dumps(visual_assets, ensure_ascii=False)
+                p.visual_assets_json = vis_str
+                visual_updates[p.id] = vis_str
             except Exception:
                 visual_assets = []
 
@@ -349,6 +352,17 @@ def serialize_session_results(session_obj: SessionModel) -> Dict[str, Any]:
             "visual_assets": compact_visuals,
             "matrix": m,
         })
+
+    if visual_updates:
+        cache_db = SessionLocal()
+        try:
+            for pid, vis_json in visual_updates.items():
+                cache_db.query(PaperModel).filter(PaperModel.id == pid).update({"visual_assets_json": vis_json})
+            cache_db.commit()
+        except Exception:
+            cache_db.rollback()
+        finally:
+            cache_db.close()
 
     total_pages_all = total_pages_kept + total_pages_trimmed
     pct_saved = round((total_pages_trimmed / total_pages_all) * 100, 1) if total_pages_all > 0 else 0.0

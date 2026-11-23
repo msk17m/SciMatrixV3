@@ -4886,6 +4886,7 @@
 }
 
 .thesis-dropzone {
+  display: block;
   border: 2px dashed var(--border-strong);
   border-radius: 12px;
   padding: 20px 16px;
@@ -4893,6 +4894,33 @@
   cursor: pointer;
   background: var(--bg-subtle);
   transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.ingested-preview-details {
+  border: 1px solid var(--border-light);
+  border-radius: 10px;
+  padding: 8px 12px;
+  background: var(--bg-subtle);
+}
+
+.ingested-preview-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 6px;
+  margin-top: 8px;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.ingested-preview-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-card);
+  min-width: 0;
 }
 
 .thesis-dropzone.drag-active,

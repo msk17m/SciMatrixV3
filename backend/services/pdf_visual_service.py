@@ -180,16 +180,40 @@ def _looks_like_caption_block(text: str, is_table: bool) -> Optional[Tuple[str, 
     return num, cleaned[:420]
 
 
-def _collect_page_graphic_regions(page: Any, page_w: float, page_h: float) -> List[Tuple[float, float, float, float]]:
+def _collect_page_graphic_regions(
+    page: Any,
+    page_w: float,
+    page_h: float,
+    raw_drawings: Optional[List[Any]] = None,
+) -> List[Tuple[float, float, float, float]]:
     regions: List[Tuple[float, float, float, float]] = []
 
-    # Signal 1: Vector drawing clusters (PyMuPDF >= 1.24)
+    # Signal 1: Vector drawing clusters (use fast O(N) band bucketing when a page has >400 tiny paths)
     try:
-        clusters = page.cluster_drawings()
-        for c in clusters or []:
-            r = (float(c.x0), float(c.y0), float(c.x1), float(c.y1))
-            if (r[2] - r[0]) >= 55 and (r[3] - r[1]) >= 40:
-                regions.append(r)
+        if raw_drawings is None:
+            raw_drawings = page.get_cdrawings() if hasattr(page, "get_cdrawings") else page.get_drawings()
+        if raw_drawings and len(raw_drawings) > 400:
+            # Coarse 48pt vertical stripe aggregation in O(N) avoids quadratic cluster_drawings stalls
+            band_boxes: Dict[int, List[Tuple[float, float, float, float]]] = {}
+            for d in raw_drawings:
+                r = d.get("rect") if isinstance(d, dict) else getattr(d, "rect", None)
+                if not r:
+                    continue
+                x0, y0, x1, y1 = float(r[0]), float(r[1]), float(r[2]), float(r[3])
+                if (x1 - x0) >= page_w * 0.92 and (y1 - y0) >= page_h * 0.92:
+                    continue
+                band = int(y0 // 48)
+                band_boxes.setdefault(band, []).append((x0, y0, x1, y1))
+            for band_rects in band_boxes.values():
+                u = _union_rects(band_rects)
+                if (u[2] - u[0]) >= 55 and (u[3] - u[1]) >= 40:
+                    regions.append(u)
+        else:
+            clusters = page.cluster_drawings()
+            for c in clusters or []:
+                r = (float(c.x0), float(c.y0), float(c.x1), float(c.y1))
+                if (r[2] - r[0]) >= 55 and (r[3] - r[1]) >= 40:
+                    regions.append(r)
     except Exception:
         pass
 
@@ -224,7 +248,13 @@ def _collect_page_graphic_regions(page: Any, page_w: float, page_h: float) -> Li
     return merged
 
 
-def _collect_page_tables(page: Any) -> List[Dict[str, Any]]:
+def _collect_page_tables(
+    page: Any,
+    has_table_caption: bool = False,
+    drawings_cnt: int = 0,
+) -> List[Dict[str, Any]]:
+    if not has_table_caption or drawings_cnt > 400:
+        return []
     out: List[Dict[str, Any]] = []
     try:
         finder = page.find_tables()
@@ -278,10 +308,14 @@ def extract_pdf_visual_manifest(
             page_w = float(page_rect.width or 595.0)
             page_h = float(page_rect.height or 842.0)
 
-            graphic_regions = _collect_page_graphic_regions(page, page_w, page_h)
-            detected_tables = _collect_page_tables(page)
+            try:
+                raw_drawings = page.get_cdrawings() if hasattr(page, "get_cdrawings") else page.get_drawings()
+            except Exception:
+                raw_drawings = []
+            drawings_cnt = len(raw_drawings or [])
+            graphic_regions = _collect_page_graphic_regions(page, page_w, page_h, raw_drawings=raw_drawings)
 
-            # Parse caption blocks from PyMuPDF blocks
+            # Parse caption blocks from PyMuPDF blocks first so table finder can skip dense/captionless pages
             fig_captions: List[Dict[str, Any]] = []
             table_captions: List[Dict[str, Any]] = []
             text_blocks: List[Tuple[Tuple[float, float, float, float], str]] = []
@@ -312,6 +346,12 @@ def extract_pdf_visual_manifest(
                 if f_match:
                     num, cap = f_match
                     fig_captions.append({"bbox": bbox, "num": num, "caption": cap})
+
+            detected_tables = _collect_page_tables(
+                page,
+                has_table_caption=bool(table_captions),
+                drawings_cnt=drawings_cnt,
+            )
 
             used_graphic_idxs: set[int] = set()
             used_table_idxs: set[int] = set()
@@ -621,27 +661,33 @@ def extract_pdf_table_data(pdf_bytes: bytes, asset: Dict[str, Any]) -> Dict[str,
         page_num = max(1, min(int(asset.get("page") or 1), len(doc)))
         page = doc[page_num - 1]
         asset_bbox = tuple(float(v) for v in (asset.get("bbox") or [0, 0, page.rect.width, page.rect.height]))
+        clip_rect = pymupdf.Rect(*asset_bbox) & page.rect
+
+        try:
+            drawings_cnt = len(page.get_cdrawings() if hasattr(page, "get_cdrawings") else page.get_drawings())
+        except Exception:
+            drawings_cnt = 0
 
         best_rows: List[List[str]] = []
         best_overlap = -1.0
-        try:
-            finder = page.find_tables()
-            for tbl in getattr(finder, "tables", None) or []:
-                tbox = tuple(float(v) for v in tbl.bbox)
-                ix0, iy0 = max(asset_bbox[0], tbox[0]), max(asset_bbox[1], tbox[1])
-                ix1, iy1 = min(asset_bbox[2], tbox[2]), min(asset_bbox[3], tbox[3])
-                overlap = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
-                if overlap > best_overlap:
-                    extracted = tbl.extract() or []
-                    if extracted:
-                        best_overlap = overlap
-                        best_rows = [[re.sub(r"\s+", " ", str(c or "")).strip() for c in row] for row in extracted]
-        except Exception:
-            pass
+        if drawings_cnt <= 800 and not clip_rect.is_empty:
+            try:
+                finder = page.find_tables(clip=clip_rect)
+                for tbl in getattr(finder, "tables", None) or []:
+                    tbox = tuple(float(v) for v in tbl.bbox)
+                    ix0, iy0 = max(asset_bbox[0], tbox[0]), max(asset_bbox[1], tbox[1])
+                    ix1, iy1 = min(asset_bbox[2], tbox[2]), min(asset_bbox[3], tbox[3])
+                    overlap = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+                    if overlap > best_overlap:
+                        extracted = tbl.extract() or []
+                        if extracted:
+                            best_overlap = overlap
+                            best_rows = [[re.sub(r"\s+", " ", str(c or "")).strip() for c in row] for row in extracted]
+            except Exception:
+                pass
 
         if not best_rows:
             # Borderless-table fallback: preserve spatial lines within table bbox
-            clip_rect = pymupdf.Rect(*asset_bbox) & page.rect
             raw_txt = page.get_text("text", clip=clip_rect) or ""
             lines = [ln.strip() for ln in raw_txt.splitlines() if ln.strip()]
             best_rows = [re.split(r"\s{2,}|\t", ln) for ln in lines[:40]]

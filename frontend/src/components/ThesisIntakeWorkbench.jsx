@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
   aiAllocateProjectSections,
@@ -22,7 +22,9 @@ export default function ThesisIntakeWorkbench({
   onOpenBilling,
   onClose,
 }) {
+  const fileInputRef = useRef(null);
   const [filesUploading, setFilesUploading] = useState(false);
+  const [uploadingCount, setUploadingCount] = useState(0);
   const [dragActive, setDragActive] = useState(false);
   const [isConfidential, setIsConfidential] = useState(false);
   const [enrichMetadata, setEnrichMetadata] = useState(true);
@@ -101,6 +103,7 @@ export default function ThesisIntakeWorkbench({
     if (!files.length || !project?.id || filesUploading) return;
     setError("");
     setInfoMsg("");
+    setUploadingCount(files.length);
     setFilesUploading(true);
     try {
       const res = await uploadProjectBulkFiles(project.id, files, {
@@ -116,10 +119,14 @@ export default function ThesisIntakeWorkbench({
           (res.matched_pdfs_to_refs ? ` (${res.matched_pdfs_to_refs} PDFs merged into Excel/RIS/Bib rows)` : "") +
           (res.enrichment?.abstracts_filled ? ` · Enriched ${res.enrichment.abstracts_filled} abstracts via OpenAlex.` : ".")
       );
+      if (Array.isArray(res?.errors) && res.errors.length > 0) {
+        setError(res.errors.join(" · "));
+      }
     } catch (err) {
       setError(err.message || "Bulk ingestion failed.");
     } finally {
       setFilesUploading(false);
+      setUploadingCount(0);
     }
   };
 
@@ -362,8 +369,31 @@ export default function ThesisIntakeWorkbench({
           </div>
         </div>
 
-        <label
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept={ACCEPTED_EXTS}
+          multiple
+          style={{ display: "none" }}
+          disabled={filesUploading}
+          onChange={(e) => {
+            const picked = Array.from(e.target.files || []);
+            e.target.value = "";
+            if (picked.length > 0) handleBulkFiles(picked);
+          }}
+        />
+
+        <div
           className={`thesis-dropzone ${dragActive ? "drag-active" : ""}`}
+          role="button"
+          tabIndex={0}
+          onClick={() => !filesUploading && fileInputRef.current?.click()}
+          onKeyDown={(e) => {
+            if ((e.key === "Enter" || e.key === " ") && !filesUploading) {
+              e.preventDefault();
+              fileInputRef.current?.click();
+            }
+          }}
           onDragEnter={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -372,6 +402,8 @@ export default function ThesisIntakeWorkbench({
           onDragOver={(e) => {
             e.preventDefault();
             e.stopPropagation();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+            if (!dragActive) setDragActive(true);
           }}
           onDragLeave={(e) => {
             e.preventDefault();
@@ -380,27 +412,52 @@ export default function ThesisIntakeWorkbench({
           }}
           onDrop={handleDrop}
         >
-          <input
-            type="file"
-            accept={ACCEPTED_EXTS}
-            multiple
-            style={{ display: "none" }}
-            disabled={filesUploading}
-            onChange={(e) => {
-              const picked = e.target.files;
-              e.target.value = "";
-              handleBulkFiles(picked);
-            }}
-          />
           <div style={{ fontWeight: 700, fontSize: "0.9rem", color: "var(--text-main)" }}>
             {filesUploading
-              ? "Ingesting, Reconciling DOIs & Enriching Abstracts..."
+              ? `Uploading & Ingesting ${uploadingCount || ""} File(s)... (Reconciling DOIs & Enriching Abstracts)`
               : "Drag & Drop Any Mix of PDFs, .xlsx / .csv Spreadsheets, .ris, and .bib Files"}
           </div>
           <div style={{ fontSize: "0.75rem", color: "var(--text-muted)", marginTop: "4px" }}>
             Scopus / Web of Science / PubMed Excel columns auto-map · Uploaded PDFs automatically merge onto matching DOI rows
           </div>
-        </label>
+          <div style={{ marginTop: "10px" }}>
+            <button
+              type="button"
+              className="btn-secondary"
+              style={{ padding: "6px 14px", fontSize: "0.78rem" }}
+              disabled={filesUploading}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (!filesUploading) fileInputRef.current?.click();
+              }}
+            >
+              {filesUploading ? "Uploading..." : "Choose Files (PDF / Excel / CSV / RIS / BibTeX)"}
+            </button>
+          </div>
+        </div>
+
+        {libraryPapers.length > 0 && (
+          <details className="ingested-preview-details">
+            <summary style={{ cursor: "pointer", fontSize: "0.76rem", fontWeight: 600, color: "var(--text-secondary)" }}>
+              Uploaded Project Library ({libraryPapers.length} paper{libraryPapers.length === 1 ? "" : "s"} ready for Step 2 AI Allocation)
+            </summary>
+            <div className="ingested-preview-strip">
+              {libraryPapers.slice(0, 60).map((lp) => (
+                <div key={lp.id} className="ingested-preview-chip" title={lp.title}>
+                  <span className={`pdf-status-pill ${lp.pdf_status}`}>
+                    {lp.pdf_status === "local" ? "PDF" : lp.pdf_status === "oa" ? "OA" : "Ref"}
+                  </span>
+                  <span className="section-paper-title">{lp.title}</span>
+                </div>
+              ))}
+              {libraryPapers.length > 60 && (
+                <div style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>
+                  +{libraryPapers.length - 60} more papers
+                </div>
+              )}
+            </div>
+          </details>
+        )}
 
         <div style={{ display: "flex", gap: "16px", flexWrap: "wrap", fontSize: "0.76rem", color: "var(--text-secondary)" }}>
           <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
@@ -627,9 +684,9 @@ export default function ThesisIntakeWorkbench({
                                   accept=".pdf,application/pdf"
                                   style={{ display: "none" }}
                                   onChange={(e) => {
-                                    const f = e.target.files?.[0];
+                                    const pickedFile = (e.target.files && e.target.files[0]) || null;
                                     e.target.value = "";
-                                    handleAttachMissingPdf(bid, lp.id, f);
+                                    if (pickedFile) handleAttachMissingPdf(bid, lp.id, pickedFile);
                                   }}
                                 />
                               </label>
