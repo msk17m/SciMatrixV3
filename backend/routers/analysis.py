@@ -504,7 +504,10 @@ async def _run_pipeline_task(session_id: str, run_stress_test: bool) -> Dict[str
             init_db.close()
 
         completed_count = 0
-        sem = asyncio.Semaphore(3)
+        has_gemini = bool((config.GEMINI_API_KEY or "").strip())
+        is_test_env = config.APP_ENV == "test"
+        concurrency = 3 if (has_gemini or is_test_env) else max(1, min(2, len(config.get_groq_api_keys()) or 1))
+        sem = asyncio.Semaphore(concurrency)
         usage_accum: List[AIUsageMetrics] = []
 
         async def _extract_one(paper_id: int) -> Optional[Dict[str, Any]]:
@@ -598,6 +601,8 @@ async def _run_pipeline_task(session_id: str, run_stress_test: bool) -> Dict[str
                             usage_accum.append(rel_metrics)
                         matrix_dict = verify_and_filter_matrix(matrix_dict, page_texts, mode=session_mode)
                     else:
+                        if not has_gemini and not is_test_env:
+                            await asyncio.sleep(0.35)
                         has_pdf = bool(storage_key and storage.exists(storage_key))
                         if has_pdf:
                             with storage.local_path(storage_key) as local_pdf_path:
@@ -912,7 +917,11 @@ async def analyze_session(
             detail="AI analysis engine is not configured on this server (missing GEMINI_API_KEY).",
         )
 
-    entitlement_src = reserve_session_entitlement(db, current_user, session_obj)
+    entitlement_src = (
+        session_obj.entitlement_source or "already_entitled"
+        if session_obj.entitlement_consumed
+        else reserve_session_entitlement(db, current_user, session_obj)
+    )
     session_obj.status = "processing"
     session_obj.error_message = None
     session_obj.progress_step = "starting"

@@ -30,6 +30,8 @@ export default function MatrixTable({
   onInspectQuote,
   showCustomExplorer = false,
   onToggleCustomExplorer,
+  onRetryMissing = null,
+  isProcessing = false,
 }) {
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [localSelectedQuote, setLocalSelectedQuote] = useState(null);
@@ -372,6 +374,16 @@ export default function MatrixTable({
   const selectedStatus = localSelectedQuote?.verification_status;
   const isSelectedVerified =
     selectedStatus === "verified" || (!selectedStatus && localSelectedQuote?.verified === true);
+  const missingPapers = useMemo(
+    () => (papers || []).filter((p) => p && p.extraction_status !== "done"),
+    [papers]
+  );
+  const failedMissingCount = useMemo(
+    () => missingPapers.filter((p) => p.extraction_status === "failed").length,
+    [missingPapers]
+  );
+  const pendingMissingCount = missingPapers.length - failedMissingCount;
+
   const isSelectedScanned =
     selectedStatus === "scanned_visual" || selectedStatus === "UNVERIFIED_SCANNED_VISUAL_EXTRACTION";
 
@@ -388,6 +400,45 @@ export default function MatrixTable({
               Unlock Full Matrix Pass
             </button>
           )}
+        </div>
+      )}
+
+      {missingPapers.length > 0 && (
+        <div
+          className="alert-banner warning"
+          style={{ flexDirection: "column", alignItems: "stretch", gap: "8px" }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "10px" }}>
+            <span style={{ fontSize: "0.82rem", fontWeight: 600 }}>
+              ⚠ {missingPapers.length} of {papers.length} uploaded paper(s) were not extracted yet ({failedMissingCount} failed · {pendingMissingCount} pending) and are omitted from the matrix below.
+            </span>
+            {onRetryMissing && (
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ padding: "5px 12px", fontSize: "0.76rem", fontWeight: 700 }}
+                disabled={isProcessing}
+                onClick={onRetryMissing}
+              >
+                {isProcessing ? "Retrying Extraction..." : "↻ Retry Missing Papers (0 Credits)"}
+              </button>
+            )}
+          </div>
+          <details style={{ fontSize: "0.75rem" }}>
+            <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+              View omitted paper details ({missingPapers.length})
+            </summary>
+            <div style={{ display: "flex", flexDirection: "column", gap: "4px", marginTop: "6px" }}>
+              {missingPapers.map((mp) => (
+                <div key={mp.id} style={{ display: "flex", gap: "8px", alignItems: "baseline", flexWrap: "wrap" }}>
+                  <strong>{mp.filename}</strong>
+                  <span style={{ opacity: 0.85 }}>
+                    — {mp.extraction_error || mp.extraction_status || "pending"}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </details>
         </div>
       )}
 

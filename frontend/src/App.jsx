@@ -1440,6 +1440,8 @@ export default function App() {
                       onInspectQuote={handleInspectQuote}
                       showCustomExplorer={showCustomExplorer}
                       onToggleCustomExplorer={setShowCustomExplorer}
+                      onRetryMissing={handleAnalyze}
+                      isProcessing={isProcessing}
                     />
                   )}
 

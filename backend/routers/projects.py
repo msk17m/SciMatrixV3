@@ -215,6 +215,7 @@ def _serialize_project(
                 "mode": s.mode,
                 "status": s.status,
                 "paper_count": len(s.papers),
+                "extracted_count": sum(1 for p in s.papers if p.extraction_status == "done"),
                 "created_at": s.created_at.isoformat() if s.created_at else None,
             }
             for s in sess_rows
@@ -1282,8 +1283,8 @@ async def _incorporate_project_oa_task(
                 )
                 if proj:
                     synced = _sync_incorporated_pdfs_into_linked_sessions(sdb, proj, user_id)
-                    status_obj["synced_to_sessions"] = synced
                     sdb.commit()
+                    status_obj["synced_to_sessions"] = synced
             finally:
                 sdb.close()
         status_obj["status"] = "completed"
@@ -1372,17 +1373,25 @@ def get_project_incorporate_oa_status(
     db: Session = Depends(get_db),
 ):
     """Returns live progress and refreshed project counts during OA PDF incorporation."""
+    raw_job = PROJECT_OA_INGEST_STATUS.get(project_id)
+    job = (
+        {
+            **raw_job,
+            "failures": list(raw_job.get("failures") or []),
+        }
+        if raw_job
+        else {
+            "status": "idle",
+            "total": 0,
+            "processed": 0,
+            "incorporated": 0,
+            "unavailable": 0,
+            "synced_to_sessions": 0,
+            "current_title": "",
+            "failures": [],
+        }
+    )
     proj = get_owned_project_or_404(db, project_id, current_user.id)
-    job = PROJECT_OA_INGEST_STATUS.get(proj.id) or {
-        "status": "idle",
-        "total": 0,
-        "processed": 0,
-        "incorporated": 0,
-        "unavailable": 0,
-        "synced_to_sessions": 0,
-        "current_title": "",
-        "failures": [],
-    }
     return {
         "project_id": proj.id,
         "job": job,
@@ -2063,10 +2072,22 @@ async def _run_project_batch_queue_task(
             try:
                 res = await _run_pipeline_task(sid, run_stress_test=run_stress_test)
                 final_status = res.get("status") or "done"
+                extracted_cnt = len(res.get("matrices") or [])
+                total_cnt = len(res.get("papers") or [])
+                failed_cnt = max(0, total_cnt - extracted_cnt)
                 _update_project_batch_state(
                     project_id,
-                    lambda st, b=bid, fst=final_status: next(
-                        (it.update({"status": fst}) for it in st.get("items", []) if it["bucket_id"] == b),
+                    lambda st, b=bid, fst=final_status, ec=extracted_cnt, tc=total_cnt, fc=failed_cnt: next(
+                        (
+                            it.update({
+                                "status": fst,
+                                "extracted_count": ec,
+                                "total_papers": tc,
+                                "failed_count": fc,
+                            })
+                            for it in st.get("items", [])
+                            if it["bucket_id"] == b
+                        ),
                         None,
                     ),
                 )
@@ -2244,6 +2265,10 @@ def get_project_batch_status(
             copy_it["session_status"] = s.status
             copy_it["progress_percent"] = s.progress_percent
             copy_it["progress_message"] = s.progress_message
+            copy_it["total_papers"] = len(s.papers)
+            copy_it["extracted_count"] = sum(1 for p in s.papers if p.extraction_status == "done")
+            copy_it["failed_count"] = sum(1 for p in s.papers if p.extraction_status == "failed")
+            copy_it["pending_count"] = sum(1 for p in s.papers if p.extraction_status not in {"done", "failed"})
         enriched_items.append(copy_it)
 
     batch_job["items"] = enriched_items

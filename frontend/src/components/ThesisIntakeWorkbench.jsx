@@ -409,6 +409,36 @@ export default function ThesisIntakeWorkbench({
     }
   };
 
+  const handleRetryIncompleteBatch = async () => {
+    const incompleteIds = (batchJob?.items || [])
+      .filter((it) => it.status === "partial" || it.status === "error")
+      .map((it) => it.bucket_id)
+      .filter(Boolean);
+    if (!project?.id || !incompleteIds.length || launchingBatch || batchJob?.status === "running") return;
+    setError("");
+    setInfoMsg("");
+    setCreditShortfall(null);
+    setLaunchingBatch(true);
+    try {
+      const res = await runProjectBatchMatrices(project.id, {
+        bucket_ids: incompleteIds,
+        allow_abstract_fallback: allowAbstractFallback,
+        run_stress_test: true,
+        is_confidential: isConfidential,
+      });
+      if (res?.batch_job) {
+        setBatchJob(res.batch_job);
+      }
+      setInfoMsg(
+        `Retrying missing papers across ${incompleteIds.length} incomplete section(s) (0 extra credits).`
+      );
+    } catch (err) {
+      setError(err.message || "Batch retry failed.");
+    } finally {
+      setLaunchingBatch(false);
+    }
+  };
+
   const toggleBucketSelection = (bid) => {
     setSelectedBucketIds((prev) =>
       prev.includes(bid) ? prev.filter((x) => x !== bid) : [...prev, bid]
@@ -746,13 +776,27 @@ export default function ThesisIntakeWorkbench({
       {/* LIVE BATCH STATUS BAR */}
       {batchJob && Array.isArray(batchJob.items) && batchJob.items.length > 0 && (
         <div className="info-card" style={{ background: "var(--bg-subtle)" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px", marginBottom: "8px" }}>
             <strong style={{ fontSize: "0.86rem" }}>
               Batch Multi-Section Queue Status: {String(batchJob.status || "idle").toUpperCase()}
             </strong>
-            <span style={{ fontSize: "0.74rem", color: "var(--text-muted)" }}>
-              Bounded Sequential Execution (1 section active at a time)
-            </span>
+            <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+              {batchJob.status !== "running" &&
+                batchJob.items.some((it) => it.status === "partial" || it.status === "error") && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ padding: "4px 10px", fontSize: "0.74rem", fontWeight: 700, borderColor: "var(--primary)", color: "var(--primary)" }}
+                    disabled={launchingBatch}
+                    onClick={handleRetryIncompleteBatch}
+                  >
+                    {launchingBatch ? "Starting Retry..." : "↻ Retry Incomplete Sections (0 Credits)"}
+                  </button>
+                )}
+              <span style={{ fontSize: "0.74rem", color: "var(--text-muted)" }}>
+                Bounded Sequential Execution (1 section active at a time)
+              </span>
+            </div>
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
             {batchJob.items.map((it) => (
@@ -770,7 +814,10 @@ export default function ThesisIntakeWorkbench({
                 }}
               >
                 <span>
-                  <strong>{it.subtopic_title}</strong> ({it.paper_count}p)
+                  <strong>{it.subtopic_title}</strong>{" "}
+                  {typeof it.extracted_count === "number"
+                    ? `(${it.extracted_count}/${it.total_papers || it.paper_count} extracted)`
+                    : `(${it.paper_count}p)`}
                 </span>
                 <span className="pill-badge" style={{ fontSize: "0.69rem" }}>
                   {it.status === "processing"

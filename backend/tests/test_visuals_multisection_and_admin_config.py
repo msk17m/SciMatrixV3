@@ -558,3 +558,56 @@ def test_incorporate_oa_pdfs_moves_resolved_oa_into_local_vault_and_syncs_sectio
         assert len(json.loads(lp_after.visual_assets_json or "[]")) >= 3
     finally:
         db.close()
+
+
+def test_groq_compaction_and_413_429_retry_recovery(monkeypatch):
+    import httpx
+    from backend.services import gemini_service as gs
+
+    compacted = gs._compact_pages_for_groq({str(i): ("Lipid nanoparticles " * 120) for i in range(1, 18)})
+    assert len(compacted) <= 10000
+
+    provider = gs.GeminiAIProvider()
+    monkeypatch.setattr(config, "get_groq_api_keys", lambda: ["gsk_dummy_key_1"])
+    monkeypatch.setattr(gs.time, "sleep", lambda _sec: None)
+
+    seen_calls = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body_obj):
+            self.status_code = status_code
+            self._body_obj = body_obj
+            self.text = json.dumps(body_obj)
+
+        def json(self):
+            return self._body_obj
+
+    def _fake_post(self, url, headers=None, json=None, **kwargs):  # noqa: A002
+        idx = len(seen_calls)
+        content_len = len((json or {}).get("messages", [{}])[-1].get("content", ""))
+        max_tok = (json or {}).get("max_completion_tokens")
+        seen_calls.append({"content_len": content_len, "max_tokens": max_tok})
+        if idx == 0:
+            return _FakeResp(413, {"error": {"message": "Request too large for model"}})
+        if idx == 1:
+            return _FakeResp(429, {"error": {"message": "Rate limit reached. Please try again in 1.2s"}})
+        return _FakeResp(
+            200,
+            {
+                "choices": [{"message": {"content": '{"relation_to_topic": "Directly relevant"}'}}],
+                "usage": {"prompt_tokens": 500, "completion_tokens": 20},
+            },
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", _fake_post)
+    parsed, metrics = provider._invoke_groq_sync(
+        system_instruction="Test system instruction",
+        user_prompt="X" * 11000,
+        schema_cls=gs.TopicRelationOutput,
+        stage="matrix",
+    )
+    assert parsed.relation_to_topic == "Directly relevant"
+    assert len(seen_calls) >= 3
+    assert seen_calls[1]["content_len"] < seen_calls[0]["content_len"]
+    assert seen_calls[1]["max_tokens"] <= 1600
+    assert metrics.input_tokens == 500

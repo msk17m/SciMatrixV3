@@ -516,7 +516,7 @@ def _compact_schema_spec(schema_cls: Type[BaseModel]) -> str:
     return json.dumps(schema_cls.model_json_schema(), ensure_ascii=False)
 
 
-def _compact_pages_for_groq(page_texts: Dict[str, str], max_chars: int = 13500) -> str:
+def _compact_pages_for_groq(page_texts: Dict[str, str], max_chars: int = 10000) -> str:
     """Preserves 1-based page headers while keeping total characters within Groq's 8,000 TPM budget."""
     sorted_items = sorted(
         page_texts.items(),
@@ -705,68 +705,92 @@ class GeminiAIProvider(BaseAIProvider):
             f"{compact_schema}"
         )
 
-        # Keep prompt within Groq's 8,000 TPM per-model ceiling (~15,000 chars = ~3,750 tokens)
-        trimmed_user_prompt = user_prompt[:15000] if len(user_prompt) > 15000 else user_prompt
+        # Keep prompt + completion budget safely inside Groq's 8,000 TPM per-request ceiling
+        base_max_tokens = 1024 if stage == "relation" else 2200
+        base_user_prompt = user_prompt[:11500] if len(user_prompt) > 11500 else user_prompt
         last_exc: Optional[Exception] = None
 
-        for pass_num in range(2):
+        for pass_num in range(4):
+            saw_429 = False
+            min_429_wait: Optional[float] = None
             for groq_key, model_id in ordered_candidates:
                 if groq_key in _DEAD_GROQ_KEYS:
                     continue
-                t0 = time.perf_counter()
-                try:
-                    payload = {
-                        "model": model_id,
-                        "messages": [
-                            {"role": "system", "content": full_sys},
-                            {"role": "user", "content": trimmed_user_prompt},
-                        ],
-                        "response_format": {"type": "json_object"},
-                        "max_completion_tokens": 4096,
-                        "temperature": temperature,
-                    }
-                    with httpx.Client(timeout=45.0) as client:
-                        resp = client.post(
-                            "https://api.groq.com/openai/v1/chat/completions",
-                            headers={
-                                "Authorization": f"Bearer {groq_key}",
-                                "Content-Type": "application/json",
-                            },
-                            json=payload,
-                        )
-                    if resp.status_code in {401, 403}:
-                        _DEAD_GROQ_KEYS.add(groq_key)
-                        raise RuntimeError(f"Groq {model_id} HTTP {resp.status_code}: {resp.text[:240]}")
-                    if resp.status_code == 429:
-                        wait_match = re.search(r"try again in ([0-9.]+)s", resp.text)
-                        wait_sec = float(wait_match.group(1)) if wait_match else 4.0
-                        if pass_num == 1:
-                            time.sleep(min(wait_sec + 0.5, 10.0))
-                        raise RuntimeError(f"Groq {model_id} HTTP 429 (retry in {wait_sec}s)")
-                    if resp.status_code >= 400:
-                        raise RuntimeError(f"Groq {model_id} HTTP {resp.status_code}: {resp.text[:240]}")
+                cur_user_prompt = base_user_prompt
+                cur_max_tokens = base_max_tokens
+                for attempt_shrink in range(3):
+                    t0 = time.perf_counter()
+                    try:
+                        payload = {
+                            "model": model_id,
+                            "messages": [
+                                {"role": "system", "content": full_sys},
+                                {"role": "user", "content": cur_user_prompt},
+                            ],
+                            "response_format": {"type": "json_object"},
+                            "max_completion_tokens": cur_max_tokens,
+                            "temperature": temperature,
+                        }
+                        with httpx.Client(timeout=45.0) as client:
+                            resp = client.post(
+                                "https://api.groq.com/openai/v1/chat/completions",
+                                headers={
+                                    "Authorization": f"Bearer {groq_key}",
+                                    "Content-Type": "application/json",
+                                },
+                                json=payload,
+                            )
+                        if resp.status_code in {401, 403}:
+                            _DEAD_GROQ_KEYS.add(groq_key)
+                            raise RuntimeError(f"Groq {model_id} HTTP {resp.status_code}: {resp.text[:240]}")
 
-                    body = resp.json()
-                    out_text = body["choices"][0]["message"]["content"] or "{}"
-                    validated = _coerce_and_validate_json(out_text, schema_cls)
-                    usage = body.get("usage") or {}
-                    in_tok = int(usage.get("prompt_tokens") or max(1, len(trimmed_user_prompt) // 4))
-                    out_tok = int(usage.get("completion_tokens") or max(1, len(out_text) // 4))
-                    metrics = AIUsageMetrics(
-                        model_name=model_id,
-                        stage=stage,
-                        input_tokens=in_tok,
-                        output_tokens=out_tok,
-                        estimated_cost_usd=_estimate_cost(model_id, in_tok, out_tok),
-                        latency_ms=int((time.perf_counter() - t0) * 1000),
-                    )
-                    return validated, metrics
-                except Exception as exc:
-                    last_exc = exc
-                    logger.warning("Groq model %s failed on stage %s: %s", model_id, stage, exc)
-                    continue
-            if pass_num == 0:
-                time.sleep(2.5)
+                        low_err = (resp.text or "").lower()
+                        if resp.status_code == 413 or (
+                            resp.status_code == 400 and ("too large" in low_err or "tokens per minute" in low_err)
+                        ):
+                            last_exc = RuntimeError(f"Groq {model_id} HTTP {resp.status_code}: {resp.text[:240]}")
+                            logger.warning("Groq model %s HTTP %s on stage %s (shrink=%d): %s", model_id, resp.status_code, stage, attempt_shrink, resp.text[:140])
+                            if attempt_shrink < 2:
+                                cur_user_prompt = cur_user_prompt[:max(4200, int(len(cur_user_prompt) * 0.65))]
+                                cur_max_tokens = min(cur_max_tokens, 1600)
+                                continue
+                            break
+
+                        if resp.status_code == 429:
+                            wait_match = re.search(r"try again in ([0-9.]+)s", resp.text)
+                            wait_sec = float(wait_match.group(1)) if wait_match else 4.0
+                            saw_429 = True
+                            min_429_wait = wait_sec if min_429_wait is None else min(min_429_wait, wait_sec)
+                            last_exc = RuntimeError(f"Groq {model_id} HTTP 429 (retry in {wait_sec}s)")
+                            logger.warning("Groq model %s failed on stage %s: %s", model_id, stage, last_exc)
+                            time.sleep(0.35)
+                            break
+
+                        if resp.status_code >= 400:
+                            raise RuntimeError(f"Groq {model_id} HTTP {resp.status_code}: {resp.text[:240]}")
+
+                        body = resp.json()
+                        out_text = body["choices"][0]["message"]["content"] or "{}"
+                        validated = _coerce_and_validate_json(out_text, schema_cls)
+                        usage = body.get("usage") or {}
+                        in_tok = int(usage.get("prompt_tokens") or max(1, len(cur_user_prompt) // 4))
+                        out_tok = int(usage.get("completion_tokens") or max(1, len(out_text) // 4))
+                        metrics = AIUsageMetrics(
+                            model_name=model_id,
+                            stage=stage,
+                            input_tokens=in_tok,
+                            output_tokens=out_tok,
+                            estimated_cost_usd=_estimate_cost(model_id, in_tok, out_tok),
+                            latency_ms=int((time.perf_counter() - t0) * 1000),
+                        )
+                        return validated, metrics
+                    except Exception as exc:
+                        last_exc = exc
+                        logger.warning("Groq model %s failed on stage %s: %s", model_id, stage, exc)
+                        break
+            if pass_num < 3:
+                sleep_for = min((min_429_wait or 4.0) + 1.0, 25.0) if saw_429 else 2.0
+                time.sleep(sleep_for)
 
         raise AIProviderError(f"Groq analysis failed across models ({last_exc}).") from last_exc
 
@@ -847,7 +871,7 @@ class GeminiAIProvider(BaseAIProvider):
                             pass
 
             if self._has_groq() and has_text:
-                compact_pages = _compact_pages_for_groq(page_texts, max_chars=13500)
+                compact_pages = _compact_pages_for_groq(page_texts, max_chars=10000)
                 groq_prompt = f"{prompt_text}\n\n<paper_text>\n{compact_pages}\n</paper_text>"
                 validated, metrics = self._invoke_groq_sync(
                     system_instruction=MATRIX_SYSTEM_PROMPT,
