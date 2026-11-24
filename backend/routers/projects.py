@@ -60,6 +60,8 @@ from backend.services.url_import_service import (
 logger = logging.getLogger("scimatrix.projects")
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 ACTIVE_PROJECT_BATCH_TASKS: Dict[str, asyncio.Task] = {}
+ACTIVE_PROJECT_OA_INGEST_TASKS: Dict[str, asyncio.Task] = {}
+PROJECT_OA_INGEST_STATUS: Dict[str, Dict[str, Any]] = {}
 
 
 def get_owned_project_or_404(db: Session, project_id: str, user_id: str) -> ResearchProjectModel:
@@ -1004,6 +1006,386 @@ async def refresh_project_oa_links(
         "ok": True,
         "project_id": proj.id,
         "stats": stats,
+        "project": _serialize_project(db, proj, include_details=True),
+    }
+
+
+def _sync_incorporated_pdfs_into_linked_sessions(
+    db: Session,
+    proj: ResearchProjectModel,
+    user_id: str,
+) -> int:
+    """
+    Recomputes bucket readiness counters and propagates newly downloaded local PDFs
+    into already-materialized section sessions (with 0-byte storage deduplication).
+    """
+    subtopics = _safe_json_loads(proj.subtopics_json, [])
+    if not isinstance(subtopics, list) or not subtopics:
+        return 0
+
+    all_lib = {
+        r.id: r
+        for r in db.query(LibraryPaperModel)
+        .filter(LibraryPaperModel.project_id == proj.id, LibraryPaperModel.user_id == user_id)
+        .all()
+    }
+    storage = get_storage()
+    max_cap = get_quota_limit("max_papers_full", db)
+    synced_count = 0
+
+    for b in subtopics:
+        core_ids = list(b.get("core_paper_ids") or b.get("paper_ids") or [])[:max_cap]
+        core_lps = [all_lib[cid] for cid in core_ids if cid in all_lib]
+        b["readiness"] = {
+            "local_pdf": sum(1 for lp in core_lps if lp.file_sha256),
+            "oa_pdf": sum(1 for lp in core_lps if not lp.file_sha256 and _paper_has_oa_source(lp)),
+            "needs_pdf": sum(1 for lp in core_lps if not lp.file_sha256 and not _paper_has_oa_source(lp)),
+        }
+
+        sid = b.get("session_id")
+        if not sid:
+            continue
+        sess = (
+            db.query(SessionModel)
+            .filter(SessionModel.id == sid, SessionModel.user_id == user_id)
+            .first()
+        )
+        if not sess or sess.status == "processing":
+            continue
+
+        existing_papers = list(sess.papers)
+        existing_shas = {p.file_sha256 for p in existing_papers if p.file_sha256}
+        next_order = (max((p.upload_order for p in existing_papers), default=0)) + 1
+        added_here = 0
+
+        for lp in core_lps:
+            if len(existing_papers) + added_here >= max_cap:
+                break
+            if not lp.file_sha256 or lp.file_sha256 in existing_shas:
+                continue
+            lib_key = _library_pdf_storage_key(user_id, lp.file_sha256)
+            if not storage.exists(lib_key):
+                continue
+
+            raw_bytes = storage.get_bytes(lib_key)
+            passages = (
+                db.query(PaperPassageModel)
+                .filter(PaperPassageModel.library_paper_id == lp.id, PaperPassageModel.user_id == user_id)
+                .order_by(PaperPassageModel.source_page.asc(), PaperPassageModel.chunk_index.asc())
+                .all()
+            )
+            page_texts: Dict[str, str] = {}
+            if passages:
+                pages_map: Dict[str, List[str]] = {}
+                for pas in passages:
+                    pages_map.setdefault(str(pas.source_page or 1), []).append(pas.passage_text)
+                page_texts = {pg: "\n\n".join(chunks) for pg, chunks in pages_map.items()}
+                total_pages = len(page_texts)
+                pages_kept = total_pages
+                pages_trimmed = 0
+                appendices_kept = 0
+                is_scanned = False
+                visual_assets_raw = lp.visual_assets_json or "[]"
+            else:
+                pdf_info = process_and_trim_pdf_bytes(raw_bytes)
+                page_texts = pdf_info["page_texts"]
+                total_pages = pdf_info["total_pages"]
+                pages_kept = pdf_info["pages_kept"]
+                pages_trimmed = pdf_info["pages_trimmed"]
+                appendices_kept = pdf_info["appendices_kept"]
+                is_scanned = pdf_info["is_scanned"]
+                visual_assets_raw = json.dumps(pdf_info.get("visual_assets") or [], ensure_ascii=False)
+
+            fname = sanitize_filename(f"{lp.cite_key or lp.title[:48]}.pdf", fallback_index=next_order)
+            db.add(
+                PaperModel(
+                    session_id=sess.id,
+                    user_id=user_id,
+                    filename=fname,
+                    file_sha256=lp.file_sha256,
+                    storage_key=lib_key,
+                    file_size_bytes=len(raw_bytes),
+                    source_url=lp.pdf_url,
+                    is_confidential=bool(sess.is_confidential or lp.is_confidential),
+                    total_pages=total_pages,
+                    pages_kept=pages_kept,
+                    pages_trimmed=pages_trimmed,
+                    appendices_kept=appendices_kept,
+                    is_scanned=is_scanned,
+                    extraction_status="pending",
+                    page_texts_json=json.dumps(page_texts, ensure_ascii=False),
+                    visual_assets_json=visual_assets_raw,
+                    upload_order=next_order,
+                )
+            )
+            existing_shas.add(lp.file_sha256)
+            next_order += 1
+            added_here += 1
+            synced_count += 1
+
+    proj.subtopics_json = json.dumps(subtopics, ensure_ascii=False)
+    db.flush()
+    return synced_count
+
+
+async def _incorporate_project_oa_task(
+    project_id: str,
+    user_id: str,
+    candidate_ids: List[str],
+) -> None:
+    """
+    Background worker that concurrently downloads & parses resolved OA PDFs / NIH BioC
+    full-text documents into the user's Local Library Vault, demotes dead links honestly,
+    and syncs incorporated papers into any linked section sessions.
+    """
+    status_obj = PROJECT_OA_INGEST_STATUS.setdefault(
+        project_id,
+        {
+            "status": "running",
+            "total": len(candidate_ids),
+            "processed": 0,
+            "incorporated": 0,
+            "unavailable": 0,
+            "synced_to_sessions": 0,
+            "current_title": "",
+            "failures": [],
+        },
+    )
+
+    prep_db = SessionLocal()
+    try:
+        rows = (
+            prep_db.query(LibraryPaperModel)
+            .filter(
+                LibraryPaperModel.project_id == project_id,
+                LibraryPaperModel.user_id == user_id,
+                LibraryPaperModel.id.in_(candidate_ids),
+            )
+            .all()
+        )
+        snapshots = [
+            {
+                "id": r.id,
+                "title": r.title,
+                "authors": _safe_json_loads(r.authors_json, []),
+                "year": r.publication_year,
+                "venue": r.venue,
+                "doi": r.doi,
+                "pdf_url": r.pdf_url,
+                "arxiv_id": r.arxiv_id,
+                "tags": _safe_json_loads(r.tags_json, []),
+                "abstract": r.abstract,
+            }
+            for r in rows
+        ]
+    finally:
+        prep_db.close()
+
+    storage = get_storage()
+    sem = asyncio.Semaphore(6)
+    db_write_lock = asyncio.Lock()
+
+    async def _process_one(item: Dict[str, Any]) -> None:
+        lp_id = item["id"]
+        async with sem:
+            status_obj["current_title"] = item["title"] or ""
+            try:
+                _, pdf_bytes, _ = await resolve_and_fetch_oa_paper_pdf(
+                    pdf_url=item["pdf_url"],
+                    doi=item["doi"],
+                    arxiv_id=item["arxiv_id"],
+                    tags=item["tags"],
+                    meta={
+                        "title": item["title"],
+                        "authors": item["authors"],
+                        "year": item["year"],
+                        "venue": item["venue"],
+                        "doi": item["doi"],
+                        "abstract": item["abstract"],
+                    },
+                    max_mb=config.MAX_FILE_SIZE_MB,
+                )
+                info = await asyncio.to_thread(process_and_trim_pdf_bytes, pdf_bytes)
+                sha = info["file_sha256"]
+                storage.put_bytes(
+                    _library_pdf_storage_key(user_id, sha),
+                    info["trimmed_bytes"],
+                    content_type="application/pdf",
+                )
+                vis_str = json.dumps(info.get("visual_assets") or [], ensure_ascii=False)
+
+                async with db_write_lock:
+                    wdb = SessionLocal()
+                    try:
+                        lp = (
+                            wdb.query(LibraryPaperModel)
+                            .filter(LibraryPaperModel.id == lp_id, LibraryPaperModel.user_id == user_id)
+                            .first()
+                        )
+                        if lp:
+                            lp.file_sha256 = sha
+                            if lp.tier == "tier3_metadata":
+                                lp.tier = "tier2_fulltext"
+                            lp.visual_assets_json = vis_str
+                            index_library_paper_passages(
+                                wdb,
+                                lp,
+                                info["page_texts"],
+                                abstract=lp.abstract or "",
+                            )
+                            wdb.commit()
+                    finally:
+                        wdb.close()
+                status_obj["incorporated"] += 1
+            except Exception as exc:
+                async with db_write_lock:
+                    wdb = SessionLocal()
+                    try:
+                        lp = (
+                            wdb.query(LibraryPaperModel)
+                            .filter(LibraryPaperModel.id == lp_id, LibraryPaperModel.user_id == user_id)
+                            .first()
+                        )
+                        if lp:
+                            lp.pdf_url = None
+                            clean_tags = [
+                                t for t in _safe_json_loads(lp.tags_json, [])
+                                if not str(t).lower().startswith(("pmcid:", "oa_alt:"))
+                            ]
+                            if "oa_unavailable" not in clean_tags:
+                                clean_tags.append("oa_unavailable")
+                            lp.tags_json = json.dumps(clean_tags, ensure_ascii=False)
+                            wdb.commit()
+                    finally:
+                        wdb.close()
+                status_obj["unavailable"] += 1
+                if len(status_obj["failures"]) < 20:
+                    status_obj["failures"].append({
+                        "id": lp_id,
+                        "title": (item["title"] or "")[:90],
+                        "reason": str(exc)[:140],
+                    })
+            finally:
+                status_obj["processed"] += 1
+
+    try:
+        if snapshots:
+            await asyncio.gather(*(_process_one(it) for it in snapshots), return_exceptions=True)
+
+        async with db_write_lock:
+            sdb = SessionLocal()
+            try:
+                proj = (
+                    sdb.query(ResearchProjectModel)
+                    .filter(ResearchProjectModel.id == project_id, ResearchProjectModel.user_id == user_id)
+                    .first()
+                )
+                if proj:
+                    synced = _sync_incorporated_pdfs_into_linked_sessions(sdb, proj, user_id)
+                    status_obj["synced_to_sessions"] = synced
+                    sdb.commit()
+            finally:
+                sdb.close()
+        status_obj["status"] = "completed"
+        status_obj["current_title"] = ""
+    finally:
+        ACTIVE_PROJECT_OA_INGEST_TASKS.pop(project_id, None)
+
+
+@router.post("/{project_id}/incorporate-oa-pdfs", status_code=status.HTTP_202_ACCEPTED)
+async def incorporate_project_oa_pdfs(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    One-click download of all resolved Open-Access PDFs and NIH BioC PMC full-text documents
+    into the project's Local PDF Vault + linked section sessions.
+    """
+    rate_limiter.check("project_incorporate_oa", current_user.id, limit=15, window_seconds=60)
+    proj = get_owned_project_or_404(db, project_id, current_user.id)
+
+    existing_task = ACTIVE_PROJECT_OA_INGEST_TASKS.get(proj.id)
+    if existing_task and not existing_task.done():
+        return {
+            "ok": True,
+            "project_id": proj.id,
+            "job": PROJECT_OA_INGEST_STATUS.get(proj.id),
+        }
+
+    lib_rows = (
+        db.query(LibraryPaperModel)
+        .filter(
+            LibraryPaperModel.project_id == proj.id,
+            LibraryPaperModel.user_id == current_user.id,
+            LibraryPaperModel.file_sha256.is_(None),
+        )
+        .all()
+    )
+    candidate_ids = [
+        lp.id for lp in lib_rows if not lp.is_confidential and _paper_has_oa_source(lp)
+    ]
+    if not candidate_ids:
+        job = {
+            "status": "completed",
+            "total": 0,
+            "processed": 0,
+            "incorporated": 0,
+            "unavailable": 0,
+            "synced_to_sessions": 0,
+            "current_title": "",
+            "failures": [],
+        }
+        PROJECT_OA_INGEST_STATUS[proj.id] = job
+        return {
+            "ok": True,
+            "project_id": proj.id,
+            "job": job,
+            "project": _serialize_project(db, proj, include_details=True),
+        }
+
+    job_state = {
+        "status": "running",
+        "total": len(candidate_ids),
+        "processed": 0,
+        "incorporated": 0,
+        "unavailable": 0,
+        "synced_to_sessions": 0,
+        "current_title": "",
+        "failures": [],
+    }
+    PROJECT_OA_INGEST_STATUS[proj.id] = job_state
+    task = asyncio.create_task(_incorporate_project_oa_task(proj.id, current_user.id, candidate_ids))
+    ACTIVE_PROJECT_OA_INGEST_TASKS[proj.id] = task
+
+    return {
+        "ok": True,
+        "project_id": proj.id,
+        "job": job_state,
+    }
+
+
+@router.get("/{project_id}/incorporate-oa-status")
+def get_project_incorporate_oa_status(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Returns live progress and refreshed project counts during OA PDF incorporation."""
+    proj = get_owned_project_or_404(db, project_id, current_user.id)
+    job = PROJECT_OA_INGEST_STATUS.get(proj.id) or {
+        "status": "idle",
+        "total": 0,
+        "processed": 0,
+        "incorporated": 0,
+        "unavailable": 0,
+        "synced_to_sessions": 0,
+        "current_title": "",
+        "failures": [],
+    }
+    return {
+        "project_id": proj.id,
+        "job": job,
         "project": _serialize_project(db, proj, include_details=True),
     }
 

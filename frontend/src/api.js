@@ -343,6 +343,16 @@ export async function refreshProjectOaLinks(projectId) {
   });
 }
 
+export async function incorporateProjectOaPdfs(projectId) {
+  return apiRequest(`/api/projects/${encodeURIComponent(projectId)}/incorporate-oa-pdfs`, {
+    method: "POST",
+  });
+}
+
+export async function getProjectIncorporateOaStatus(projectId) {
+  return apiRequest(`/api/projects/${encodeURIComponent(projectId)}/incorporate-oa-status`);
+}
+
 export async function aiAllocateProjectSections(projectId, payload = {}) {
   return apiRequest(`/api/projects/${encodeURIComponent(projectId)}/ai-allocate-sections`, {
     method: "POST",

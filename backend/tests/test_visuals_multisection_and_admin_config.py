@@ -452,3 +452,109 @@ def test_spreadsheet_rejects_consensus_urls_and_refresh_oa_links(client: TestCli
     assert body["project"]["readiness_summary"]["oa_pdf"] == 0
     assert body["project"]["readiness_summary"]["needs_pdf"] == 1
     assert body["project"]["library_papers"][0]["pdf_status"] == "missing"
+
+
+def test_incorporate_oa_pdfs_moves_resolved_oa_into_local_vault_and_syncs_sections(
+    client: TestClient,
+    monkeypatch,
+):
+    from backend.routers import projects as projects_router
+
+    user = _create_user_and_token(client, "incorporate_oa@university.edu", credits=3)
+    proj_resp = client.post(
+        "/api/projects",
+        headers=user["headers"],
+        json={"title": "Incorporate OA Test", "overarching_topic": "LNP Incorporation"},
+    )
+    assert proj_resp.status_code == 201
+    proj_id = proj_resp.json()["id"]
+
+    # Create one OA paper + one linked empty section session referencing it
+    db = SessionLocal()
+    try:
+        lp = LibraryPaperModel(
+            id="oa-inc-paper-1",
+            user_id=user["id"],
+            project_id=proj_id,
+            tier="tier3_metadata",
+            cite_key="patel2025oa",
+            title="Biodegradable Ionizable Lipid Delivery Study",
+            doi="10.1038/s41467-025-00001-1",
+            pdf_url="https://www.nature.com/articles/s41467-025-00001-1.pdf",
+            tags_json=json.dumps(["pmcid:PMC999999"]),
+            abstract="Potent LNP formulation.",
+        )
+        db.add(lp)
+        proj_obj = db.query(ResearchProjectModel).filter(ResearchProjectModel.id == proj_id).first()
+        proj_obj.subtopics_json = json.dumps([
+            {
+                "bucket_id": "sec_1",
+                "subtopic_title": "Section 1 Delivery",
+                "core_paper_ids": ["oa-inc-paper-1"],
+                "supporting_paper_ids": [],
+                "paper_ids": ["oa-inc-paper-1"],
+            }
+        ])
+        db.commit()
+    finally:
+        db.close()
+
+    # Materialize once BEFORE resolving failed or let it materialize AFTER; first create empty linked session
+    db = SessionLocal()
+    try:
+        from backend.models import SessionModel
+
+        sess = SessionModel(
+            id="sess-sync-oa-1",
+            user_id=user["id"],
+            project_id=proj_id,
+            subtopic_label="Section 1 Delivery",
+            topic="Section 1 Delivery",
+            mode="full",
+            status="draft",
+        )
+        db.add(sess)
+        proj_obj = db.query(ResearchProjectModel).filter(ResearchProjectModel.id == proj_id).first()
+        subs = json.loads(proj_obj.subtopics_json)
+        subs[0]["session_id"] = sess.id
+        proj_obj.subtopics_json = json.dumps(subs)
+        db.commit()
+    finally:
+        db.close()
+
+    sample_pdf = _make_visual_academic_pdf_bytes("Biodegradable Ionizable Lipid Delivery Study")
+
+    async def _fake_resolve(**kwargs):
+        return ("s41467-025-00001-1.pdf", sample_pdf, "https://www.nature.com/articles/s41467-025-00001-1.pdf")
+
+    monkeypatch.setattr(projects_router, "resolve_and_fetch_oa_paper_pdf", _fake_resolve)
+
+    start_resp = client.post(f"/api/projects/{proj_id}/incorporate-oa-pdfs", headers=user["headers"])
+    assert start_resp.status_code == 202, start_resp.text
+
+    final_payload = None
+    for _ in range(40):
+        st = client.get(f"/api/projects/{proj_id}/incorporate-oa-status", headers=user["headers"])
+        assert st.status_code == 200
+        payload = st.json()
+        if payload["job"]["status"] != "running":
+            final_payload = payload
+            break
+        time.sleep(0.05)
+
+    assert final_payload is not None
+    assert final_payload["job"]["status"] == "completed"
+    assert final_payload["job"]["incorporated"] == 1
+    assert final_payload["job"]["synced_to_sessions"] == 1
+    assert final_payload["project"]["readiness_summary"]["local_pdf"] == 1
+    assert final_payload["project"]["readiness_summary"]["oa_pdf"] == 0
+    assert final_payload["project"]["sessions"][0]["paper_count"] == 1
+
+    db = SessionLocal()
+    try:
+        lp_after = db.query(LibraryPaperModel).filter(LibraryPaperModel.id == "oa-inc-paper-1").first()
+        assert lp_after.file_sha256 is not None
+        assert lp_after.tier == "tier2_fulltext"
+        assert len(json.loads(lp_after.visual_assets_json or "[]")) >= 3
+    finally:
+        db.close()

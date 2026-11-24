@@ -5,6 +5,8 @@ import {
   apiRequest,
   attachPdfToSectionPaper,
   getProjectBatchStatus,
+  getProjectIncorporateOaStatus,
+  incorporateProjectOaPdfs,
   materializeProjectSection,
   refreshProjectOaLinks,
   runProjectBatchMatrices,
@@ -46,6 +48,8 @@ export default function ThesisIntakeWorkbench({
   const [attachingPaperId, setAttachingPaperId] = useState("");
   const [launchingBatch, setLaunchingBatch] = useState(false);
   const [refreshingOa, setRefreshingOa] = useState(false);
+  const [startingOaIngest, setStartingOaIngest] = useState(false);
+  const [oaIngestJob, setOaIngestJob] = useState(null);
   const [batchJob, setBatchJob] = useState(project?.batch_job || null);
 
   const [error, setError] = useState("");
@@ -100,6 +104,42 @@ export default function ThesisIntakeWorkbench({
     };
   }, [project?.id, batchJob?.status]);
 
+  // Poll live OA PDF incorporation progress while running
+  useEffect(() => {
+    if (!project?.id || oaIngestJob?.status !== "running") return undefined;
+    let active = true;
+    const timer = setInterval(async () => {
+      try {
+        const res = await getProjectIncorporateOaStatus(project.id);
+        if (!active) return;
+        if (res?.project && onProjectUpdated) {
+          onProjectUpdated(res.project);
+        }
+        const job = res?.job;
+        if (job) {
+          setOaIngestJob(job);
+          if (job.status !== "running") {
+            const syncNote = job.synced_to_sessions
+              ? ` (synced ${job.synced_to_sessions} into existing sections)`
+              : "";
+            const unavailNote = job.unavailable
+              ? ` · ${job.unavailable} embargoed/paywalled moved to Needs PDF.`
+              : ".";
+            setInfoMsg(
+              `Incorporated ${job.incorporated || 0} OA full-text PDFs into your Local Vault${syncNote}${unavailNote}`
+            );
+          }
+        }
+      } catch {
+        // ignore transient poll failure
+      }
+    }, 1500);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [project?.id, oaIngestJob?.status]);
+
   const handleBulkFiles = async (fileList) => {
     const files = Array.from(fileList || []);
     if (!files.length || !project?.id || filesUploading) return;
@@ -150,6 +190,29 @@ export default function ThesisIntakeWorkbench({
       setError(err.message || "Failed to resolve Open-Access PDF links.");
     } finally {
       setRefreshingOa(false);
+    }
+  };
+
+  const handleIncorporateOaPdfs = async () => {
+    if (!project?.id || startingOaIngest || oaIngestJob?.status === "running") return;
+    setError("");
+    setInfoMsg("");
+    setStartingOaIngest(true);
+    try {
+      const res = await incorporateProjectOaPdfs(project.id);
+      if (res?.project && onProjectUpdated) {
+        onProjectUpdated(res.project);
+      }
+      if (res?.job) {
+        setOaIngestJob(res.job);
+        if (res.job.status === "completed" && res.job.total === 0) {
+          setInfoMsg("All resolved Open-Access papers are already incorporated into your Local PDF Vault.");
+        }
+      }
+    } catch (err) {
+      setError(err.message || "Failed to incorporate Open-Access PDFs.");
+    } finally {
+      setStartingOaIngest(false);
     }
   };
 
@@ -394,15 +457,75 @@ export default function ThesisIntakeWorkbench({
                 type="button"
                 className="btn-secondary"
                 style={{ padding: "3px 10px", fontSize: "0.72rem" }}
-                disabled={refreshingOa}
+                disabled={refreshingOa || oaIngestJob?.status === "running"}
                 onClick={handleRefreshOaLinks}
                 title="Clean non-PDF landing links and resolve verified Open-Access PDFs + NIH PMC full-text sources"
               >
                 {refreshingOa ? "Resolving OA..." : "🔄 Resolve OA PDFs"}
               </button>
             )}
+            {(readiness.oa_pdf > 0 || oaIngestJob?.status === "running") && (
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ width: "auto", padding: "4px 12px", fontSize: "0.73rem" }}
+                disabled={startingOaIngest || refreshingOa || oaIngestJob?.status === "running"}
+                onClick={handleIncorporateOaPdfs}
+                title="Download all resolved Open-Access PDFs & NIH PMC full-text papers into your Local PDF Vault and sync them into sections"
+              >
+                {oaIngestJob?.status === "running"
+                  ? `Incorporating ${oaIngestJob.processed || 0}/${oaIngestJob.total || readiness.oa_pdf}...`
+                  : `⬇ Incorporate OA PDFs (${readiness.oa_pdf})`}
+              </button>
+            )}
           </div>
         </div>
+
+        {oaIngestJob?.status === "running" && (
+          <div
+            style={{
+              padding: "8px 12px",
+              borderRadius: "8px",
+              background: "var(--bg-subtle)",
+              border: "1px solid var(--border-light)",
+              display: "flex",
+              flexDirection: "column",
+              gap: "6px",
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.75rem", gap: "8px" }}>
+              <strong>
+                Incorporating OA PDFs into Local Vault ({oaIngestJob.processed || 0}/{oaIngestJob.total || 0})
+              </strong>
+              <span style={{ color: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}>
+                {oaIngestJob.incorporated || 0} saved · {oaIngestJob.unavailable || 0} unavailable
+              </span>
+            </div>
+            <div
+              style={{
+                width: "100%",
+                height: "6px",
+                borderRadius: "999px",
+                background: "var(--border-light)",
+                overflow: "hidden",
+              }}
+            >
+              <div
+                style={{
+                  height: "100%",
+                  width: `${oaIngestJob.total ? Math.round(((oaIngestJob.processed || 0) / oaIngestJob.total) * 100) : 0}%`,
+                  background: "var(--primary)",
+                  transition: "width 0.25s ease",
+                }}
+              />
+            </div>
+            {oaIngestJob.current_title && (
+              <div style={{ fontSize: "0.71rem", color: "var(--text-muted)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                Fetching: {oaIngestJob.current_title}
+              </div>
+            )}
+          </div>
+        )}
 
         <input
           ref={fileInputRef}

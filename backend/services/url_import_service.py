@@ -569,7 +569,10 @@ async def fetch_pmc_bioc_fulltext_pdf_bytes(
         resp = await client.get(bioc_url)
         if resp.status_code != 200:
             raise ValueError(f"NIH BioC returned HTTP {resp.status_code} for {pmc_norm}.")
-        payload = resp.json()
+        try:
+            payload = resp.json()
+        except Exception as exc:
+            raise ValueError(f"NIH BioC full text is unavailable or embargoed for {pmc_norm}.") from exc
 
     docs = payload[0].get("documents", []) if isinstance(payload, list) and payload else (payload.get("documents", []) if isinstance(payload, dict) else [])
     passages = docs[0].get("passages", []) if docs else []
