@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from backend import config
 from backend.models import (
+    AIUsageLogModel,
     BatchPaperAssignmentOutput,
     CitationSupportBatchOutput,
     CrossSynthesis,
@@ -32,6 +33,15 @@ from backend.models import (
     StudentIdVerificationOutput,
     SubtopicBlueprintOutput,
     ThesisSectionAllocationOutput,
+)
+from backend.services.model_router_service import (
+    AIDailySpendCapError,
+    RapidRouterClient,
+    get_effective_stage_policy,
+    has_rapidrouter_configured,
+    is_legacy_groq_fallback_enabled,
+    render_scanned_pdf_page_images,
+    smart_slice_paper_pages,
 )
 from backend.services.quote_verifier import verify_and_filter_matrix, verify_grounded_claim
 
@@ -55,6 +65,64 @@ class AIUsageMetrics:
     output_tokens: int
     estimated_cost_usd: float
     latency_ms: int
+    provider_name: Optional[str] = None
+    cached_tokens: int = 0
+    reasoning_tokens: int = 0
+    fallbacks_tried: int = 0
+    healing_applied: bool = False
+    balance_exhausted_free_fallback: bool = False
+
+
+def build_usage_log_entry(
+    *,
+    user_id: str,
+    session_id: Optional[str],
+    metrics: Any,
+    stage_override: Optional[str] = None,
+    status: str = "ok",
+) -> AIUsageLogModel:
+    """Builds an AIUsageLogModel row from an AIUsageMetrics object or telemetry dict."""
+    if isinstance(metrics, dict):
+        stage_val = stage_override or metrics.get("stage") or "unknown"
+        model_val = str(metrics.get("model_name") or config.EXTRACTION_MODEL)[:128]
+        provider_val = metrics.get("provider_name")
+        in_tok = int(metrics.get("input_tokens") or 0)
+        cached_tok = int(metrics.get("cached_tokens") or 0)
+        out_tok = int(metrics.get("output_tokens") or 0)
+        reason_tok = int(metrics.get("reasoning_tokens") or 0)
+        cost_usd = float(metrics.get("estimated_cost_usd") or 0.0)
+        lat_ms = int(metrics.get("latency_ms") or 0)
+        fb_tried = int(metrics.get("fallbacks_tried") or 0)
+        healed = bool(metrics.get("healing_applied"))
+    else:
+        stage_val = stage_override or getattr(metrics, "stage", "unknown")
+        model_val = str(getattr(metrics, "model_name", config.EXTRACTION_MODEL))[:128]
+        provider_val = getattr(metrics, "provider_name", None)
+        in_tok = int(getattr(metrics, "input_tokens", 0) or 0)
+        cached_tok = int(getattr(metrics, "cached_tokens", 0) or 0)
+        out_tok = int(getattr(metrics, "output_tokens", 0) or 0)
+        reason_tok = int(getattr(metrics, "reasoning_tokens", 0) or 0)
+        cost_usd = float(getattr(metrics, "estimated_cost_usd", 0.0) or 0.0)
+        lat_ms = int(getattr(metrics, "latency_ms", 0) or 0)
+        fb_tried = int(getattr(metrics, "fallbacks_tried", 0) or 0)
+        healed = bool(getattr(metrics, "healing_applied", False))
+
+    return AIUsageLogModel(
+        user_id=user_id,
+        session_id=session_id,
+        stage=str(stage_val)[:32],
+        model_name=model_val,
+        provider_name=str(provider_val)[:64] if provider_val else None,
+        input_tokens=in_tok,
+        cached_tokens=cached_tok,
+        output_tokens=out_tok,
+        reasoning_tokens=reason_tok,
+        estimated_cost_usd=cost_usd,
+        latency_ms=lat_ms,
+        fallbacks_tried=fb_tried,
+        healing_applied=healed,
+        status=status,
+    )
 
 
 class TopicRelationOutput(BaseModel):
@@ -162,6 +230,8 @@ async def _call_with_retry(fn, max_retries: int = 2, call_timeout: float = 95.0)
     for attempt in range(max_retries):
         try:
             return await asyncio.wait_for(asyncio.to_thread(fn), timeout=call_timeout)
+        except AIDailySpendCapError as cap_exc:
+            raise AIProviderError(str(cap_exc)) from cap_exc
         except asyncio.TimeoutError as exc:
             last_err = TimeoutError(f"Gemini API call timed out after {int(call_timeout)}s")
             if attempt < max_retries - 1:
@@ -171,13 +241,15 @@ async def _call_with_retry(fn, max_retries: int = 2, call_timeout: float = 95.0)
             break
         except Exception as exc:
             last_err = exc
+            if isinstance(exc, AIDailySpendCapError):
+                raise AIProviderError(str(exc)) from exc
             err_str = str(exc).lower()
             if any(m in err_str for m in transient_markers) and attempt < max_retries - 1:
                 await asyncio.sleep(delay)
                 delay *= 1.8
                 continue
             break
-    logger.error("Gemini API call failed: %s", last_err)
+    logger.error("AI gateway call failed: %s", last_err)
     raise AIProviderError(f"Upstream AI analysis failed or timed out ({last_err}). Please retry shortly.") from last_err
 
 
@@ -604,7 +676,7 @@ def _compact_matrices_for_synthesis(matrices: List[Dict[str, Any]], max_chars: i
 
 
 class GeminiAIProvider(BaseAIProvider):
-    """Production Google Gemini & Groq dual-engine provider with automatic failover."""
+    """Unified RapidRouter, Google Gemini & Legacy Groq multi-gateway provider with automatic failover."""
 
     def _get_client(self) -> genai.Client:
         key = (config.GEMINI_API_KEY or "").strip()
@@ -614,14 +686,49 @@ class GeminiAIProvider(BaseAIProvider):
             )
         return genai.Client(api_key=key, http_options={"timeout": 35000})
 
+    def _has_rapidrouter(self) -> bool:
+        return bool(has_rapidrouter_configured())
+
     def _has_gemini(self) -> bool:
         return bool((config.GEMINI_API_KEY or "").strip())
 
     def _has_groq(self) -> bool:
         return bool(config.get_groq_api_keys())
 
+    def _is_groq_allowed(self) -> bool:
+        if not self._has_groq():
+            return False
+        if self._has_rapidrouter() or self._has_gemini():
+            return is_legacy_groq_fallback_enabled()
+        return True
+
     def is_configured(self) -> bool:
-        return self._has_gemini() or self._has_groq()
+        return self._has_rapidrouter() or self._has_gemini() or self._is_groq_allowed()
+
+    def _invoke_rapidrouter_sync(
+        self,
+        *,
+        system_instruction: str,
+        user_prompt: str,
+        schema_cls: Type[BaseModel],
+        stage: str,
+        temperature: Optional[float] = None,
+        multimodal_parts: Optional[List[Dict[str, Any]]] = None,
+        override_model: Optional[str] = None,
+    ) -> Tuple[Any, AIUsageMetrics]:
+        rr = RapidRouterClient()
+        validated, m_dict = rr.invoke_structured(
+            stage=stage,
+            system_instruction=system_instruction,
+            user_prompt=user_prompt,
+            schema_cls=schema_cls,
+            compact_schema_spec=_compact_schema_spec(schema_cls),
+            coerce_fn=_coerce_and_validate_json,
+            temperature=temperature,
+            multimodal_parts=multimodal_parts,
+            override_model=override_model,
+        )
+        return validated, AIUsageMetrics(**m_dict)
 
     def _invoke_gemini_sync(
         self,
@@ -824,6 +931,47 @@ class GeminiAIProvider(BaseAIProvider):
         )
 
         def _invoke():
+            if self._has_rapidrouter():
+                try:
+                    if has_text:
+                        pol, _ = get_effective_stage_policy("matrix")
+                        sliced = smart_slice_paper_pages(page_texts, max_chars=pol.max_input_chars)
+                        rr_prompt = f"{prompt_text}\n\n<paper_text>\n{sliced}\n</paper_text>"
+                        validated, metrics = self._invoke_rapidrouter_sync(
+                            system_instruction=MATRIX_SYSTEM_PROMPT,
+                            user_prompt=rr_prompt,
+                            schema_cls=PaperMatrix,
+                            stage="matrix",
+                            temperature=0.0,
+                        )
+                        return validated.model_dump(), metrics
+                    if pdf_path and pdf_path.is_file():
+                        rendered_pages = render_scanned_pdf_page_images(pdf_path.read_bytes(), max_pages=8, dpi=130)
+                        if not rendered_pages:
+                            raise FileNotFoundError(f"Scanned PDF contained no renderable pages for '{filename}'.")
+                        mm_parts: List[Dict[str, Any]] = [{"type": "text", "text": prompt_text}]
+                        for pg_num, img_uri in rendered_pages:
+                            mm_parts.append({"type": "text", "text": f"--- PAGE {pg_num} ---"})
+                            mm_parts.append({"type": "image_url", "image_url": {"url": img_uri}})
+                        validated, metrics = self._invoke_rapidrouter_sync(
+                            system_instruction=MATRIX_SYSTEM_PROMPT,
+                            user_prompt=prompt_text,
+                            schema_cls=PaperMatrix,
+                            stage="matrix_scanned",
+                            temperature=0.0,
+                            multimodal_parts=mm_parts,
+                        )
+                        return validated.model_dump(), metrics
+                    raise FileNotFoundError(f"Stored PDF binary and text missing for '{filename}'. Please re-upload.")
+                except AIDailySpendCapError:
+                    raise
+                except FileNotFoundError:
+                    raise
+                except Exception as rr_exc:
+                    if not (self._has_gemini() or (self._is_groq_allowed() and has_text)):
+                        raise
+                    logger.warning("RapidRouter matrix extraction failed for %s, failing over: %s", filename, rr_exc)
+
             if self._has_gemini():
                 uploaded_file = None
                 doc_part = None
@@ -860,7 +1008,7 @@ class GeminiAIProvider(BaseAIProvider):
                 except FileNotFoundError:
                     raise
                 except Exception as gem_exc:
-                    if not (self._has_groq() and has_text):
+                    if not (self._is_groq_allowed() and has_text):
                         raise
                     logger.warning("Gemini matrix extraction failed for %s, failing over to Groq: %s", filename, gem_exc)
                 finally:
@@ -870,7 +1018,7 @@ class GeminiAIProvider(BaseAIProvider):
                         except Exception:
                             pass
 
-            if self._has_groq() and has_text:
+            if self._is_groq_allowed() and has_text:
                 compact_pages = _compact_pages_for_groq(page_texts, max_chars=10000)
                 groq_prompt = f"{prompt_text}\n\n<paper_text>\n{compact_pages}\n</paper_text>"
                 validated, metrics = self._invoke_groq_sync(
@@ -919,25 +1067,10 @@ class GeminiAIProvider(BaseAIProvider):
         sys_inst = "You are an academic research analyst. Use only the provided paper summary."
 
         def _invoke():
-            if self._has_gemini():
-                try:
-                    parsed, metrics = self._invoke_gemini_sync(
-                        contents=prompt,
-                        system_instruction=sys_inst,
-                        schema_cls=TopicRelationOutput,
-                        stage="relation",
-                        fallback_in_chars=len(prompt),
-                        temperature=0.0,
-                    )
-                    return parsed.relation_to_topic, metrics
-                except Exception as gem_exc:
-                    if not self._has_groq():
-                        raise
-                    logger.warning("Gemini relation refresh failed, failing over to Groq: %s", gem_exc)
-
-            parsed, metrics = self._invoke_groq_sync(
+            parsed, metrics = self._run_structured_stage(
                 system_instruction=sys_inst,
-                user_prompt=prompt,
+                prompt_contents=prompt,
+                groq_prompt=prompt,
                 schema_cls=TopicRelationOutput,
                 stage="relation",
                 temperature=0.0,
@@ -963,25 +1096,10 @@ class GeminiAIProvider(BaseAIProvider):
         )
 
         def _invoke():
-            if self._has_gemini():
-                try:
-                    parsed, metrics = self._invoke_gemini_sync(
-                        contents=prompt,
-                        system_instruction=SYNTHESIS_SYSTEM_PROMPT,
-                        schema_cls=CrossSynthesis,
-                        stage="synthesis",
-                        fallback_in_chars=len(prompt),
-                        temperature=0.0,
-                    )
-                    return parsed.model_dump(), metrics
-                except Exception as gem_exc:
-                    if not self._has_groq():
-                        raise
-                    logger.warning("Gemini synthesis failed, failing over to Groq: %s", gem_exc)
-
-            parsed, metrics = self._invoke_groq_sync(
+            parsed, metrics = self._run_structured_stage(
                 system_instruction=SYNTHESIS_SYSTEM_PROMPT,
-                user_prompt=prompt,
+                prompt_contents=prompt,
+                groq_prompt=prompt,
                 schema_cls=CrossSynthesis,
                 stage="synthesis",
                 temperature=0.0,
@@ -1009,25 +1127,10 @@ class GeminiAIProvider(BaseAIProvider):
         )
 
         def _invoke():
-            if self._has_gemini():
-                try:
-                    parsed, metrics = self._invoke_gemini_sync(
-                        contents=prompt,
-                        system_instruction=HYPOTHESIS_SYSTEM_PROMPT,
-                        schema_cls=HypothesisOutput,
-                        stage="hypothesis",
-                        fallback_in_chars=len(prompt),
-                        temperature=0.1,
-                    )
-                    return parsed.model_dump(), metrics
-                except Exception as gem_exc:
-                    if not self._has_groq():
-                        raise
-                    logger.warning("Gemini hypothesis failed, failing over to Groq: %s", gem_exc)
-
-            parsed, metrics = self._invoke_groq_sync(
+            parsed, metrics = self._run_structured_stage(
                 system_instruction=HYPOTHESIS_SYSTEM_PROMPT,
-                user_prompt=prompt,
+                prompt_contents=prompt,
+                groq_prompt=prompt,
                 schema_cls=HypothesisOutput,
                 stage="hypothesis",
                 temperature=0.1,
@@ -1058,25 +1161,10 @@ class GeminiAIProvider(BaseAIProvider):
         )
 
         def _invoke():
-            if self._has_gemini():
-                try:
-                    parsed, metrics = self._invoke_gemini_sync(
-                        contents=prompt,
-                        system_instruction=STRESS_TEST_SYSTEM_PROMPT,
-                        schema_cls=DevilAdvocateCritique,
-                        stage="stress_test",
-                        fallback_in_chars=len(prompt),
-                        temperature=0.1,
-                    )
-                    return parsed.model_dump(), metrics
-                except Exception as gem_exc:
-                    if not self._has_groq():
-                        raise
-                    logger.warning("Gemini stress test failed, failing over to Groq: %s", gem_exc)
-
-            parsed, metrics = self._invoke_groq_sync(
+            parsed, metrics = self._run_structured_stage(
                 system_instruction=STRESS_TEST_SYSTEM_PROMPT,
-                user_prompt=prompt,
+                prompt_contents=prompt,
+                groq_prompt=prompt,
                 schema_cls=DevilAdvocateCritique,
                 stage="stress_test",
                 temperature=0.1,
@@ -1095,6 +1183,21 @@ class GeminiAIProvider(BaseAIProvider):
         stage: str,
         temperature: float = 0.0,
     ) -> Tuple[Any, AIUsageMetrics]:
+        if self._has_rapidrouter():
+            try:
+                return self._invoke_rapidrouter_sync(
+                    system_instruction=system_instruction,
+                    user_prompt=groq_prompt,
+                    schema_cls=schema_cls,
+                    stage=stage,
+                    temperature=temperature,
+                )
+            except AIDailySpendCapError:
+                raise
+            except Exception as rr_exc:
+                if not (self._has_gemini() or self._is_groq_allowed()):
+                    raise
+                logger.warning("RapidRouter failed on stage %s, failing over: %s", stage, rr_exc)
         if self._has_gemini():
             try:
                 return self._invoke_gemini_sync(
@@ -1106,16 +1209,18 @@ class GeminiAIProvider(BaseAIProvider):
                     temperature=temperature,
                 )
             except Exception as gem_exc:
-                if not self._has_groq():
+                if not self._is_groq_allowed():
                     raise
                 logger.warning("Gemini failed on stage %s, failing over to Groq: %s", stage, gem_exc)
-        return self._invoke_groq_sync(
-            system_instruction=system_instruction,
-            user_prompt=groq_prompt,
-            schema_cls=schema_cls,
-            stage=stage,
-            temperature=temperature,
-        )
+        if self._is_groq_allowed():
+            return self._invoke_groq_sync(
+                system_instruction=system_instruction,
+                user_prompt=groq_prompt,
+                schema_cls=schema_cls,
+                stage=stage,
+                temperature=temperature,
+            )
+        raise AIConfigurationError("No configured AI gateway is enabled for this stage.")
 
     async def expand_search_query(self, query: str) -> Tuple[Dict[str, Any], AIUsageMetrics]:
         if not self.is_configured():
@@ -1221,9 +1326,12 @@ class GeminiAIProvider(BaseAIProvider):
         safe_topic = _escape_delimiters(overarching_topic)
         sys_inst = (
             "You are a thesis research architect. Propose coherent, non-overlapping literature review sub-topic buckets "
-            f"(target {max(2, min(target_buckets, 10))} buckets, each capped at 20 core papers) with tailored semantic search queries."
+            "(each capped at 20 core papers) with tailored semantic search queries."
         )
-        prompt = f"<overarching_topic>{safe_topic}</overarching_topic>"
+        prompt = (
+            f"<target_buckets>{max(2, min(target_buckets, 10))}</target_buckets>\n"
+            f"<overarching_topic>{safe_topic}</overarching_topic>"
+        )
 
         def _invoke():
             parsed, metrics = self._run_structured_stage(
@@ -1372,6 +1480,28 @@ class GeminiAIProvider(BaseAIProvider):
         )
 
         def _invoke():
+            if self._has_rapidrouter():
+                try:
+                    data_uri = f"data:{mime_type or 'image/jpeg'};base64,{base64.b64encode(image_bytes).decode('ascii')}"
+                    mm_parts = [
+                        {"type": "text", "text": prompt_txt},
+                        {"type": "image_url", "image_url": {"url": data_uri}},
+                    ]
+                    parsed, metrics = self._invoke_rapidrouter_sync(
+                        system_instruction=sys_inst,
+                        user_prompt=prompt_txt,
+                        schema_cls=StudentIdVerificationOutput,
+                        stage="student_id_verify",
+                        temperature=0.0,
+                        multimodal_parts=mm_parts,
+                    )
+                    return parsed.model_dump(), metrics
+                except AIDailySpendCapError:
+                    raise
+                except Exception as rr_exc:
+                    if not self._has_gemini():
+                        raise
+                    logger.warning("RapidRouter student_id_verify failed, failing over to Gemini: %s", rr_exc)
             if self._has_gemini():
                 part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type or "image/jpeg")
                 parsed, metrics = self._invoke_gemini_sync(
@@ -1383,7 +1513,7 @@ class GeminiAIProvider(BaseAIProvider):
                     temperature=0.0,
                 )
                 return parsed.model_dump(), metrics
-            raise AIConfigurationError("Multimodal Gemini API key required for Student ID card inspection.")
+            raise AIConfigurationError("Multimodal RapidRouter or Gemini API key required for Student ID card inspection.")
 
         return await _call_with_retry(_invoke)
 
@@ -1519,16 +1649,17 @@ class GeminiAIProvider(BaseAIProvider):
             for idx, p in enumerate(papers_catalog)
         ]
 
-        # Single-call path for <= 120 papers
+        # Single-call path for <= 120 papers (100% static system prompt for automatic prefix caching)
         if n <= 120:
             sys_inst = (
                 "You are a systematic literature review and thesis architect. Group ALL papers from <papers_catalog> "
-                f"into {desired_k} coherent, logical report/thesis sections. CRITICAL RULES: "
+                "into coherent, logical report/thesis sections obeying <allocation_constraints>. CRITICAL RULES: "
                 "1) Every paper index 0..N-1 MUST appear in at least one section. "
-                f"2) Each section's `core_paper_indices` MUST contain at most {cap} papers, prioritizing pdf='local' or 'oa' and highest relevance/citations. "
+                "2) Each section's `core_paper_indices` MUST NOT exceed `max_core_papers_per_section`, prioritizing pdf='local' or 'oa' and highest relevance/citations. "
                 "3) Any additional papers for a section go into `supporting_paper_indices`."
             )
             prompt = (
+                f"<allocation_constraints>{{\"target_sections\":{desired_k},\"max_core_papers_per_section\":{cap}}}</allocation_constraints>\n"
                 f"<overarching_topic>{_escape_delimiters(overarching_topic)}</overarching_topic>\n"
                 f"<preferred_section_hints>{json.dumps(hints, ensure_ascii=False)}</preferred_section_hints>\n"
                 f"<papers_catalog>{json.dumps(compact_catalog, ensure_ascii=False)}</papers_catalog>"
@@ -1561,10 +1692,11 @@ class GeminiAIProvider(BaseAIProvider):
         ]
 
         bp_sys = (
-            f"Design {desired_k} coherent academic report/thesis sections covering <overarching_topic>, "
+            "Design coherent academic report/thesis sections obeying <target_sections> covering <overarching_topic>, "
             "<preferred_section_hints>, and <corpus_topic_clusters>. Return section titles, rationale, and search queries."
         )
         bp_prompt = (
+            f"<target_sections>{desired_k}</target_sections>\n"
             f"<overarching_topic>{_escape_delimiters(overarching_topic)}</overarching_topic>\n"
             f"<preferred_section_hints>{json.dumps(hints, ensure_ascii=False)}</preferred_section_hints>\n"
             f"<corpus_topic_clusters>{json.dumps(cluster_digest, ensure_ascii=False)}</corpus_topic_clusters>"
@@ -1593,6 +1725,9 @@ class GeminiAIProvider(BaseAIProvider):
         total_out = arch_metrics.output_tokens
         total_cost = arch_metrics.estimated_cost_usd
         total_ms = arch_metrics.latency_ms
+        total_cached = arch_metrics.cached_tokens
+        total_reasoning = arch_metrics.reasoning_tokens
+        total_fallbacks = arch_metrics.fallbacks_tried
 
         for start in range(0, n, 80):
             batch_items = compact_catalog[start : start + 80]
@@ -1621,6 +1756,9 @@ class GeminiAIProvider(BaseAIProvider):
             total_out += bm.output_tokens
             total_cost += bm.estimated_cost_usd
             total_ms += bm.latency_ms
+            total_cached += bm.cached_tokens
+            total_reasoning += bm.reasoning_tokens
+            total_fallbacks += bm.fallbacks_tried
 
             for a in b_out.get("assignments") or []:
                 try:
@@ -1656,6 +1794,10 @@ class GeminiAIProvider(BaseAIProvider):
             output_tokens=total_out,
             estimated_cost_usd=round(total_cost, 6),
             latency_ms=total_ms,
+            provider_name=arch_metrics.provider_name,
+            cached_tokens=total_cached,
+            reasoning_tokens=total_reasoning,
+            fallbacks_tried=total_fallbacks,
         )
         return validated, agg_metrics
 

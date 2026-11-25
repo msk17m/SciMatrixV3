@@ -1,8 +1,11 @@
 import React, { useEffect, useState } from "react";
 import {
   apiRequest,
+  fetchAdminAiRouter,
   fetchAdminConfig,
   resetAdminConfig,
+  testAdminAiRouter,
+  updateAdminAiRouter,
   updateAdminFeaturesConfig,
   updateAdminPackageConfig,
 } from "../api";
@@ -34,7 +37,7 @@ const QUOTA_META = [
 ];
 
 export default function AdminConsole({ onClose, onConfigUpdated }) {
-  const [activeTab, setActiveTab] = useState("analytics"); // "analytics" | "pricing" | "features" | "users" | "audits" | "maintenance"
+  const [activeTab, setActiveTab] = useState("analytics"); // "analytics" | "pricing" | "ai_router" | "features" | "users" | "audits" | "maintenance"
   const [overview, setOverview] = useState(null);
   const [usersList, setUsersList] = useState([]);
   const [totalUsersCount, setTotalUsersCount] = useState(0);
@@ -53,6 +56,18 @@ export default function AdminConsole({ onClose, onConfigUpdated }) {
   const [studentDiscountDraft, setStudentDiscountDraft] = useState(30);
   const [bannerDraft, setBannerDraft] = useState("");
   const [savingFeatures, setSavingFeatures] = useState(false);
+
+  // RapidRouter Model Routing & Token Guardrails State
+  const [aiRouter, setAiRouter] = useState(null);
+  const [aiRouterLoading, setAiRouterLoading] = useState(false);
+  const [routerPresetDraft, setRouterPresetDraft] = useState("glm_deepseek_hybrid");
+  const [routerCapDraft, setRouterCapDraft] = useState(5.0);
+  const [routerGroqFallbackDraft, setRouterGroqFallbackDraft] = useState(false);
+  const [routerKeyDraft, setRouterKeyDraft] = useState("");
+  const [stageDrafts, setStageDrafts] = useState({});
+  const [savingRouter, setSavingRouter] = useState(false);
+  const [testingRouter, setTestingRouter] = useState(false);
+  const [testRouterResult, setTestRouterResult] = useState(null);
 
   // Search & Filter
   const [searchQuery, setSearchQuery] = useState("");
@@ -105,6 +120,38 @@ export default function AdminConsole({ onClose, onConfigUpdated }) {
     setQuotasDraft(cfg?.quota_limits || {});
     setStudentDiscountDraft(cfg?.student_discount_percent ?? 30);
     setBannerDraft(cfg?.announcement_banner || "");
+  };
+
+  const syncAiRouterDrafts = (routerPayload) => {
+    setAiRouter(routerPayload);
+    setRouterPresetDraft(routerPayload?.preset || "glm_deepseek_hybrid");
+    setRouterCapDraft(routerPayload?.daily_spend_cap_usd ?? 5.0);
+    setRouterGroqFallbackDraft(Boolean(routerPayload?.enable_legacy_groq_fallback));
+    const stMap = {};
+    (routerPayload?.effective_routes || []).forEach((r) => {
+      stMap[r.stage] = {
+        primary_model: r.primary_model || "",
+        fallback_models_str: (r.fallback_models || []).join(", "),
+        max_input_chars: r.max_input_chars ?? 11000,
+        max_output_tokens: r.max_output_tokens ?? 1550,
+        reasoning_max_output_tokens: r.reasoning_max_output_tokens ?? 2600,
+        max_prompt_usd_per_m: r.max_prompt_usd_per_m ?? 0.25,
+        max_completion_usd_per_m: r.max_completion_usd_per_m ?? 0.75,
+      };
+    });
+    setStageDrafts(stMap);
+  };
+
+  const loadAiRouter = async () => {
+    setAiRouterLoading(true);
+    try {
+      const data = await fetchAdminAiRouter();
+      syncAiRouterDrafts(data);
+    } catch (err) {
+      setError(err.message || "Failed to load AI router settings.");
+    } finally {
+      setAiRouterLoading(false);
+    }
   };
 
   const loadConfig = async () => {
@@ -163,8 +210,115 @@ export default function AdminConsole({ onClose, onConfigUpdated }) {
       loadUsers();
     } else if ((activeTab === "pricing" || activeTab === "features") && !adminConfig) {
       loadConfig();
+    } else if (activeTab === "ai_router" && !aiRouter) {
+      loadAiRouter();
     }
   }, [activeTab, roleFilter]);
+
+  const handleSaveAiRouterSettings = async (e) => {
+    if (e) e.preventDefault();
+    if (savingRouter) return;
+    setError("");
+    setMsg("");
+    setSavingRouter(true);
+    try {
+      const payload = {
+        preset: routerPresetDraft,
+        daily_spend_cap_usd: Number(routerCapDraft || 0),
+        enable_legacy_groq_fallback: Boolean(routerGroqFallbackDraft),
+      };
+      if (routerKeyDraft.trim()) {
+        payload.rapidrouter_api_key = routerKeyDraft.trim();
+      }
+      const res = await updateAdminAiRouter(payload);
+      syncAiRouterDrafts(res);
+      setRouterKeyDraft("");
+      if (adminConfig) await loadConfig();
+      setMsg("Saved RapidRouter gateway settings, spend cap, and active routing preset.");
+    } catch (err) {
+      setError(err.message || "Failed to save RapidRouter settings.");
+    } finally {
+      setSavingRouter(false);
+    }
+  };
+
+  const handleSelectPreset = async (presetId) => {
+    if (savingRouter) return;
+    setError("");
+    setMsg("");
+    setRouterPresetDraft(presetId);
+    setSavingRouter(true);
+    try {
+      const res = await updateAdminAiRouter({ preset: presetId });
+      syncAiRouterDrafts(res);
+      if (adminConfig) await loadConfig();
+      setMsg(`Switched AI routing preset to "${presetId}" immediately.`);
+    } catch (err) {
+      setError(err.message || "Failed to switch routing preset.");
+    } finally {
+      setSavingRouter(false);
+    }
+  };
+
+  const handleSaveStageOverrides = async () => {
+    if (savingRouter) return;
+    setError("");
+    setMsg("");
+    setSavingRouter(true);
+    try {
+      const stage_overrides = {};
+      Object.entries(stageDrafts).forEach(([stageName, d]) => {
+        stage_overrides[stageName] = {
+          primary_model: d.primary_model,
+          fallback_models: String(d.fallback_models_str || "")
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean),
+          max_input_chars: Number(d.max_input_chars || 11000),
+          max_output_tokens: Number(d.max_output_tokens || 1550),
+          reasoning_max_output_tokens: Number(d.reasoning_max_output_tokens || 2600),
+          max_prompt_usd_per_m: Number(d.max_prompt_usd_per_m || 0.25),
+          max_completion_usd_per_m: Number(d.max_completion_usd_per_m || 0.75),
+        };
+      });
+      const res = await updateAdminAiRouter({ stage_overrides });
+      syncAiRouterDrafts(res);
+      setMsg("Saved per-stage model routing & token guardrail overrides.");
+    } catch (err) {
+      setError(err.message || "Failed to save stage overrides.");
+    } finally {
+      setSavingRouter(false);
+    }
+  };
+
+  const handleResetStageOverrides = async () => {
+    if (savingRouter) return;
+    setError("");
+    setMsg("");
+    setSavingRouter(true);
+    try {
+      const res = await updateAdminAiRouter({ reset_stage_overrides: true });
+      syncAiRouterDrafts(res);
+      setMsg("Cleared custom stage overrides back to active preset defaults.");
+    } catch (err) {
+      setError(err.message || "Failed to reset stage overrides.");
+    } finally {
+      setSavingRouter(false);
+    }
+  };
+
+  const handleTestAiRouterConnection = async () => {
+    setTestingRouter(true);
+    setTestRouterResult(null);
+    try {
+      const res = await testAdminAiRouter({});
+      setTestRouterResult(res);
+    } catch (err) {
+      setTestRouterResult({ ok: false, message: err.message || "Connection test failed." });
+    } finally {
+      setTestingRouter(false);
+    }
+  };
 
   const handleSavePackage = async (pkgCode) => {
     const draft = pkgDrafts[pkgCode];
@@ -426,6 +580,7 @@ export default function AdminConsole({ onClose, onConfigUpdated }) {
               onClick={() => {
                 loadOverview();
                 if (activeTab === "users") loadUsers();
+                if (activeTab === "ai_router") loadAiRouter();
               }}
             >
               ↻ Refresh
@@ -470,6 +625,18 @@ export default function AdminConsole({ onClose, onConfigUpdated }) {
             onClick={() => setActiveTab("pricing")}
           >
             💳 Pricing &amp; Plans
+          </button>
+          <button
+            type="button"
+            className={`pill-badge interactive ${activeTab === "ai_router" ? "active" : ""}`}
+            style={{
+              padding: "6px 14px",
+              borderRadius: "6px 6px 0 0",
+              borderBottom: activeTab === "ai_router" ? "2px solid var(--primary-accent)" : "none",
+            }}
+            onClick={() => setActiveTab("ai_router")}
+          >
+            🧠 AI Router &amp; Token Limits
           </button>
           <button
             type="button"
@@ -556,8 +723,13 @@ export default function AdminConsole({ onClose, onConfigUpdated }) {
                       <div className="kpi-val">{overview?.users?.active_pro_subscriptions || 0}</div>
                     </div>
                     <div className="kpi-box">
-                      <div className="kpi-label">Gemini AI Incurred Cost</div>
-                      <div className="kpi-val">${overview?.ai_telemetry?.estimated_cost_usd || 0}</div>
+                      <div className="kpi-label">AI Gateway Incurred Cost</div>
+                      <div className="kpi-val">
+                        ${overview?.ai_telemetry?.estimated_cost_usd || 0}{" "}
+                        <span style={{ fontSize: "0.75rem", color: "var(--text-muted)", fontWeight: 500 }}>
+                          (₹{overview?.ai_telemetry?.estimated_cost_inr || 0})
+                        </span>
+                      </div>
                     </div>
                   </div>
 
@@ -593,20 +765,35 @@ export default function AdminConsole({ onClose, onConfigUpdated }) {
                     {/* AI Model Telemetry */}
                     <div className="info-card">
                       <h4 style={{ margin: "0 0 10px", fontSize: "0.9rem", color: "var(--text-main)" }}>
-                        ⚡ Gemini AI Token Telemetry
+                        ⚡ RapidRouter &amp; AI Token Telemetry
                       </h4>
                       <div style={{ display: "flex", flexDirection: "column", gap: "8px", fontSize: "0.82rem" }}>
                         <div style={{ display: "flex", justifyContent: "space-between" }}>
-                          <span style={{ color: "var(--text-muted)" }}>Total Input Tokens:</span>
-                          <strong>{(overview?.ai_telemetry?.total_input_tokens || 0).toLocaleString()}</strong>
+                          <span style={{ color: "var(--text-muted)" }}>Active Routing Preset:</span>
+                          <strong>{overview?.ai_telemetry?.active_preset || "glm_deepseek_hybrid"}</strong>
                         </div>
                         <div style={{ display: "flex", justifyContent: "space-between" }}>
-                          <span style={{ color: "var(--text-muted)" }}>Total Output Tokens:</span>
-                          <strong>{(overview?.ai_telemetry?.total_output_tokens || 0).toLocaleString()}</strong>
+                          <span style={{ color: "var(--text-muted)" }}>Total Input (Cached Hits):</span>
+                          <strong>
+                            {(overview?.ai_telemetry?.total_input_tokens || 0).toLocaleString()} (
+                            <span style={{ color: "var(--emerald)" }}>
+                              {(overview?.ai_telemetry?.total_cached_tokens || 0).toLocaleString()} cached
+                            </span>
+                            )
+                          </strong>
                         </div>
                         <div style={{ display: "flex", justifyContent: "space-between" }}>
-                          <span style={{ color: "var(--text-muted)" }}>Est. Upstream Cost:</span>
-                          <strong style={{ color: "#a855f7" }}>${overview?.ai_telemetry?.estimated_cost_usd || 0} USD</strong>
+                          <span style={{ color: "var(--text-muted)" }}>Total Output (Thinking):</span>
+                          <strong>
+                            {(overview?.ai_telemetry?.total_output_tokens || 0).toLocaleString()} (
+                            {(overview?.ai_telemetry?.total_reasoning_tokens || 0).toLocaleString()} reasoning)
+                          </strong>
+                        </div>
+                        <div style={{ display: "flex", justifyContent: "space-between" }}>
+                          <span style={{ color: "var(--text-muted)" }}>Gateway Cost (USD / INR):</span>
+                          <strong style={{ color: "#a855f7" }}>
+                            ${overview?.ai_telemetry?.estimated_cost_usd || 0} · ₹{overview?.ai_telemetry?.estimated_cost_inr || 0}
+                          </strong>
                         </div>
                       </div>
                     </div>
@@ -668,7 +855,7 @@ export default function AdminConsole({ onClose, onConfigUpdated }) {
                     <div>
                       <h4 style={{ margin: 0, fontSize: "0.94rem" }}>Live Server-Authoritative Pricing &amp; Package Catalog</h4>
                       <p style={{ margin: "4px 0 0", fontSize: "0.77rem", color: "var(--text-muted)" }}>
-                        Changes take effect immediately in LandingView, BillingModal, and PayU/Razorpay checkout orders. Unit margin benchmark: Cold 20p = ₹5.45 · Warm 40% cache = ₹3.66 · PayU fee = 2.3%.
+                        Changes take effect immediately in LandingView, BillingModal, and PayU/Razorpay checkout orders. Unit margin benchmark ({adminConfig?.unit_cost_benchmarks?.active_preset || "glm_deepseek_hybrid"}): Cold 20p = ₹{adminConfig?.unit_cost_benchmarks?.cold_20p_section_inr ?? 1.58} · Warm 40% cache = ₹{adminConfig?.unit_cost_benchmarks?.warm_40pct_20p_section_inr ?? 0.96} · PayU fee = 2.3%.
                       </p>
                     </div>
                     <button type="button" className="btn-secondary" style={{ color: "var(--danger)" }} onClick={handleResetAllConfig}>
@@ -700,8 +887,10 @@ export default function AdminConsole({ onClose, onConfigUpdated }) {
                               const d = pkgDrafts[pkg.code] || {};
                               const sectionsCount = Math.max(Number(d.credits || 0), Number(d.monthly_quota || 0));
                               const netRev = Number(d.amount_inr || 0) * 0.977;
-                              const coldCost = sectionsCount * 5.45 + Number(d.audit_credits || 0) * 0.35;
-                              const warmCost = sectionsCount * 3.66 + Number(d.audit_credits || 0) * 0.25;
+                              const coldBench = Number(adminConfig?.unit_cost_benchmarks?.cold_20p_section_inr ?? 1.58);
+                              const warmBench = Number(adminConfig?.unit_cost_benchmarks?.warm_40pct_20p_section_inr ?? 0.96);
+                              const coldCost = sectionsCount * coldBench + Number(d.audit_credits || 0) * 0.12;
+                              const warmCost = sectionsCount * warmBench + Number(d.audit_credits || 0) * 0.07;
                               const coldMarginPct = netRev > 0 ? Math.round(((netRev - coldCost) / netRev) * 100) : null;
                               const warmMarginPct = netRev > 0 ? Math.round(((netRev - warmCost) / netRev) * 100) : null;
 
@@ -877,6 +1066,336 @@ export default function AdminConsole({ onClose, onConfigUpdated }) {
                         </div>
                       );
                     })
+                  )}
+                </div>
+              )}
+
+              {/* TAB 1B2: RAPIDROUTER MODEL ROUTING & TOKEN GUARDRAILS */}
+              {activeTab === "ai_router" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
+                  {aiRouterLoading && !aiRouter ? (
+                    <div style={{ textAlign: "center", padding: "30px", color: "var(--text-muted)" }}>
+                      Loading RapidRouter configuration and telemetry...
+                    </div>
+                  ) : (
+                    <>
+                      {/* Gateway Key, Spend Cap & Live Health Tester */}
+                      <form className="info-card form-stack" onSubmit={handleSaveAiRouterSettings}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+                          <div>
+                            <h4 style={{ margin: 0, fontSize: "0.95rem" }}>
+                              RapidRouter Paid Multi-Tier Gateway &amp; Spend Guardrails
+                            </h4>
+                            <p style={{ margin: "3px 0 0", fontSize: "0.77rem", color: "var(--text-muted)" }}>
+                              Engine: <strong>{(aiRouter?.active_engine || "unconfigured").toUpperCase()}</strong> · Key:{" "}
+                              <code>{aiRouter?.key_status?.configured ? `${aiRouter.key_status.masked_key} (${aiRouter.key_status.source})` : "Not Set"}</code> ·
+                              Today&apos;s Spend: <strong>${aiRouter?.spent_today_usd ?? 0}</strong> (₹{aiRouter?.spent_today_inr ?? 0}) / ${aiRouter?.daily_spend_cap_usd ?? 5}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            style={{ width: "auto" }}
+                            disabled={testingRouter}
+                            onClick={handleTestAiRouterConnection}
+                          >
+                            {testingRouter ? "Testing..." : "⚡ Test RapidRouter Connection"}
+                          </button>
+                        </div>
+
+                        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "10px" }}>
+                          <div>
+                            <label className="field-label">RapidRouter API Key (Server-Side Masked)</label>
+                            <input
+                              type="password"
+                              className="input-field"
+                              placeholder={
+                                aiRouter?.key_status?.configured
+                                  ? `Configured (${aiRouter.key_status.masked_key}) — paste to rotate`
+                                  : "sk-rr-v1-... (or set RAPIDROUTER_API_KEY in .env)"
+                              }
+                              value={routerKeyDraft}
+                              onChange={(e) => setRouterKeyDraft(e.target.value)}
+                              autoComplete="off"
+                            />
+                          </div>
+                          <div>
+                            <label className="field-label">Daily AI Spend Cap (USD, 0 = off)</label>
+                            <input
+                              type="number"
+                              step="0.5"
+                              min={0}
+                              max={10000}
+                              className="input-field"
+                              value={routerCapDraft}
+                              onChange={(e) => setRouterCapDraft(e.target.value)}
+                            />
+                          </div>
+                          <div style={{ display: "flex", alignItems: "flex-end" }}>
+                            <label className="admin-toggle-row" style={{ width: "100%", margin: 0 }}>
+                              <input
+                                type="checkbox"
+                                checked={Boolean(routerGroqFallbackDraft)}
+                                onChange={(e) => setRouterGroqFallbackDraft(e.target.checked)}
+                              />
+                              <span>Emergency Legacy Groq Fallback</span>
+                            </label>
+                          </div>
+                        </div>
+
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+                          <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                            Endpoint: <code>{aiRouter?.rapidrouter_base_url || "https://rapidrouter.ai/api/v1"}</code> · Gateway repairs JSON via <code>response-healing</code> ($0).
+                          </span>
+                          <button type="submit" className="btn-primary" style={{ width: "auto" }} disabled={savingRouter}>
+                            {savingRouter ? "Saving..." : "Save Router Settings"}
+                          </button>
+                        </div>
+
+                        {testRouterResult && (
+                          <div
+                            style={{
+                              padding: "10px 12px",
+                              borderRadius: "6px",
+                              fontSize: "0.8rem",
+                              background: !testRouterResult.ok
+                                ? "rgba(239, 68, 68, 0.1)"
+                                : testRouterResult.balance_warning
+                                ? "rgba(245, 158, 11, 0.12)"
+                                : "rgba(16, 185, 129, 0.1)",
+                              border: `1px solid ${
+                                !testRouterResult.ok ? "#ef4444" : testRouterResult.balance_warning ? "#f59e0b" : "#10b981"
+                              }`,
+                              color: !testRouterResult.ok ? "#ef4444" : testRouterResult.balance_warning ? "#d97706" : "#10b981",
+                            }}
+                          >
+                            <strong>
+                              {!testRouterResult.ok
+                                ? "❌ TEST FAILED"
+                                : testRouterResult.balance_warning
+                                ? "⚠️ KEY VALID · ₹0 BALANCE (FREE FALLBACK ACTIVE)"
+                                : "✅ CONNECTED"}
+                            </strong>
+                            : {testRouterResult.message}
+                            {testRouterResult.ok && (
+                              <span>
+                                {" "}
+                                · Model: <code>{testRouterResult.model}</code> · Tokens: {testRouterResult.input_tokens} in /{" "}
+                                {testRouterResult.output_tokens} out · Cost: ${testRouterResult.cost_usd} (₹{testRouterResult.cost_inr})
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </form>
+
+                      {/* 4 One-Click Presets */}
+                      <div className="info-card">
+                        <h4 style={{ margin: "0 0 10px", fontSize: "0.92rem" }}>
+                          1-Click Hybrid Routing Presets (Updated Live Across All Stages)
+                        </h4>
+                        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "10px" }}>
+                          {(aiRouter?.available_presets || []).map((preset) => {
+                            const isActive = routerPresetDraft === preset.id;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                onClick={() => handleSelectPreset(preset.id)}
+                                disabled={savingRouter}
+                                style={{
+                                  textAlign: "left",
+                                  padding: "12px",
+                                  borderRadius: "8px",
+                                  border: isActive ? "2px solid var(--primary-accent)" : "1px solid var(--border-light)",
+                                  background: isActive ? "rgba(99, 102, 241, 0.08)" : "var(--card-bg)",
+                                  cursor: "pointer",
+                                }}
+                              >
+                                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px", marginBottom: "4px" }}>
+                                  <strong style={{ fontSize: "0.86rem", color: "var(--text-main)" }}>{preset.name}</strong>
+                                  <span className="pill-badge" style={{ fontSize: "0.68rem", padding: "2px 6px" }}>
+                                    {preset.badge}
+                                  </span>
+                                </div>
+                                <div style={{ fontSize: "0.78rem", fontWeight: 700, color: "var(--emerald)", marginBottom: "4px" }}>
+                                  Cold 20p: ₹{preset.cold_20p_inr} · Warm: ₹{preset.warm_20p_inr} · {preset.clouds_count} Clouds
+                                </div>
+                                <div style={{ fontSize: "0.73rem", color: "var(--text-muted)", lineHeight: 1.4 }}>
+                                  {preset.tagline}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Stage-by-Stage Model Routing & Token Cap Table */}
+                      <div className="info-card">
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", marginBottom: "10px", flexWrap: "wrap" }}>
+                          <div>
+                            <h4 style={{ margin: 0, fontSize: "0.92rem" }}>Stage Model Routing, Fallback Chain &amp; Strict Token Guardrails</h4>
+                            <p style={{ margin: "2px 0 0", fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                              Separate token caps protect reasoning models (GLM-5.3, DeepSeek V4.1) from thinking truncation while keeping non-thinking Instruct tiers lean.
+                            </p>
+                          </div>
+                          <div style={{ display: "flex", gap: "8px" }}>
+                            <button type="button" className="btn-secondary" style={{ fontSize: "0.76rem" }} onClick={handleResetStageOverrides} disabled={savingRouter}>
+                              Reset Stage Overrides
+                            </button>
+                            <button type="button" className="btn-primary" style={{ fontSize: "0.76rem", width: "auto" }} onClick={handleSaveStageOverrides} disabled={savingRouter}>
+                              Save Stage Overrides
+                            </button>
+                          </div>
+                        </div>
+
+                        <div style={{ overflowX: "auto" }}>
+                          <table className="admin-table" style={{ fontSize: "0.76rem" }}>
+                            <thead>
+                              <tr>
+                                <th>Stage</th>
+                                <th>Primary Model ID</th>
+                                <th>Fallback Chain (comma-separated)</th>
+                                <th>Max In Chars</th>
+                                <th>Max Out (Instruct / Reason)</th>
+                                <th>Max $/1M (In / Out)</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {(aiRouter?.effective_routes || []).map((route) => {
+                                const sd = stageDrafts[route.stage] || {};
+                                const setField = (k, val) =>
+                                  setStageDrafts((prev) => ({
+                                    ...prev,
+                                    [route.stage]: { ...prev[route.stage], [k]: val },
+                                  }));
+                                return (
+                                  <tr key={route.stage}>
+                                    <td>
+                                      <strong>{route.stage}</strong>
+                                      <div style={{ fontSize: "0.68rem", color: "var(--text-muted)" }}>{route.tier}</div>
+                                    </td>
+                                    <td>
+                                      <input
+                                        type="text"
+                                        className="input-field"
+                                        style={{ minWidth: "200px", fontSize: "0.74rem", padding: "4px 6px" }}
+                                        value={sd.primary_model || ""}
+                                        onChange={(e) => setField("primary_model", e.target.value)}
+                                      />
+                                    </td>
+                                    <td>
+                                      <input
+                                        type="text"
+                                        className="input-field"
+                                        style={{ minWidth: "220px", fontSize: "0.74rem", padding: "4px 6px" }}
+                                        value={sd.fallback_models_str || ""}
+                                        onChange={(e) => setField("fallback_models_str", e.target.value)}
+                                      />
+                                    </td>
+                                    <td>
+                                      <input
+                                        type="number"
+                                        className="input-field"
+                                        style={{ width: "80px", fontSize: "0.74rem", padding: "4px 6px" }}
+                                        value={sd.max_input_chars ?? 11000}
+                                        onChange={(e) => setField("max_input_chars", e.target.value)}
+                                      />
+                                    </td>
+                                    <td>
+                                      <div style={{ display: "flex", gap: "4px" }}>
+                                        <input
+                                          type="number"
+                                          className="input-field"
+                                          style={{ width: "68px", fontSize: "0.74rem", padding: "4px 6px" }}
+                                          title="Max output tokens (non-thinking)"
+                                          value={sd.max_output_tokens ?? 1550}
+                                          onChange={(e) => setField("max_output_tokens", e.target.value)}
+                                        />
+                                        <input
+                                          type="number"
+                                          className="input-field"
+                                          style={{ width: "68px", fontSize: "0.74rem", padding: "4px 6px" }}
+                                          title="Max output tokens (reasoning models)"
+                                          value={sd.reasoning_max_output_tokens ?? 2600}
+                                          onChange={(e) => setField("reasoning_max_output_tokens", e.target.value)}
+                                        />
+                                      </div>
+                                    </td>
+                                    <td>
+                                      <div style={{ display: "flex", gap: "4px" }}>
+                                        <input
+                                          type="number"
+                                          step="0.01"
+                                          className="input-field"
+                                          style={{ width: "64px", fontSize: "0.74rem", padding: "4px 6px" }}
+                                          value={sd.max_prompt_usd_per_m ?? 0.25}
+                                          onChange={(e) => setField("max_prompt_usd_per_m", e.target.value)}
+                                        />
+                                        <input
+                                          type="number"
+                                          step="0.01"
+                                          className="input-field"
+                                          style={{ width: "64px", fontSize: "0.74rem", padding: "4px 6px" }}
+                                          value={sd.max_completion_usd_per_m ?? 0.75}
+                                          onChange={(e) => setField("max_completion_usd_per_m", e.target.value)}
+                                        />
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+
+                      {/* Live Stage Telemetry */}
+                      <div className="info-card">
+                        <h4 style={{ margin: "0 0 10px", fontSize: "0.92rem" }}>
+                          Live Per-Stage Token Utilization, Prefix Cache Hits &amp; Spend Telemetry
+                        </h4>
+                        <div style={{ overflowX: "auto" }}>
+                          <table className="admin-table" style={{ fontSize: "0.78rem" }}>
+                            <thead>
+                              <tr>
+                                <th>Stage</th>
+                                <th>Calls</th>
+                                <th>Input Tokens</th>
+                                <th>Cached Hits</th>
+                                <th>Output Tokens</th>
+                                <th>Thinking Tokens</th>
+                                <th>Fallbacks</th>
+                                <th>Avg Latency</th>
+                                <th>Cost (USD / INR)</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {(aiRouter?.stage_telemetry || []).length === 0 ? (
+                                <tr>
+                                  <td colSpan={9} style={{ textAlign: "center", color: "var(--text-muted)" }}>
+                                    No AI stage calls logged yet.
+                                  </td>
+                                </tr>
+                              ) : (
+                                aiRouter.stage_telemetry.map((row) => (
+                                  <tr key={row.stage}>
+                                    <td><strong>{row.stage}</strong></td>
+                                    <td>{row.calls}</td>
+                                    <td>{row.input_tokens.toLocaleString()}</td>
+                                    <td style={{ color: "var(--emerald)" }}>{row.cached_tokens.toLocaleString()}</td>
+                                    <td>{row.output_tokens.toLocaleString()}</td>
+                                    <td>{row.reasoning_tokens.toLocaleString()}</td>
+                                    <td>{row.fallbacks_tried}</td>
+                                    <td>{row.avg_latency_ms} ms</td>
+                                    <td>${row.cost_usd} (₹{row.cost_inr})</td>
+                                  </tr>
+                                ))
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    </>
                   )}
                 </div>
               )}

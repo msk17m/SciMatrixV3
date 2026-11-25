@@ -64,6 +64,13 @@ def _ensure_incremental_columns(eng: Engine) -> None:
             "batch_job_json": "TEXT",
             "ai_allocations_used": "INTEGER NOT NULL DEFAULT 0",
         },
+        "ai_usage_logs": {
+            "provider_name": "VARCHAR(64)",
+            "cached_tokens": "INTEGER NOT NULL DEFAULT 0",
+            "reasoning_tokens": "INTEGER NOT NULL DEFAULT 0",
+            "fallbacks_tried": "INTEGER NOT NULL DEFAULT 0",
+            "healing_applied": "BOOLEAN NOT NULL DEFAULT 0",
+        },
     }
     inspector = inspect(eng)
     existing_tables = set(inspector.get_table_names())

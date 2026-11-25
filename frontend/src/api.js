@@ -420,6 +420,24 @@ export async function resetAdminConfig() {
   return apiRequest("/api/admin/config/reset", { method: "POST" });
 }
 
+export async function fetchAdminAiRouter() {
+  return apiRequest("/api/admin/ai-router");
+}
+
+export async function updateAdminAiRouter(payload) {
+  return apiRequest("/api/admin/ai-router", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function testAdminAiRouter(payload = {}) {
+  return apiRequest("/api/admin/ai-router/test", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
 let razorpayScriptPromise = null;
 
 export function loadRazorpayCheckoutScript() {

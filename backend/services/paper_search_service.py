@@ -518,11 +518,16 @@ async def federated_paper_search(
                 screening_criteria = [str(c).strip() for c in (exp_dict.get("screening_criteria") or []) if str(c).strip()]
                 expansion_metrics = {
                     "model_name": metrics.model_name,
+                    "provider_name": getattr(metrics, "provider_name", None),
                     "stage": metrics.stage,
                     "input_tokens": metrics.input_tokens,
+                    "cached_tokens": getattr(metrics, "cached_tokens", 0),
                     "output_tokens": metrics.output_tokens,
+                    "reasoning_tokens": getattr(metrics, "reasoning_tokens", 0),
                     "estimated_cost_usd": metrics.estimated_cost_usd,
                     "latency_ms": metrics.latency_ms,
+                    "fallbacks_tried": getattr(metrics, "fallbacks_tried", 0),
+                    "healing_applied": getattr(metrics, "healing_applied", False),
                 }
         except Exception as exc:
             logger.info("AI query expansion skipped/fallback for '%s': %s", clean_query[:60], exc)

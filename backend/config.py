@@ -104,6 +104,7 @@ elif APP_ENV in {"production", "staging"} and len(JWT_SECRET_KEY) < 32:
     raise RuntimeError("CRITICAL: JWT_SECRET_KEY must be at least 32 characters in staging/production.")
 
 JWT_ALGORITHM: str = "HS256"
+SECRET_ENCRYPTION_KEY: str = (os.getenv("SECRET_ENCRYPTION_KEY") or "").strip()
 ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "15"))
 REFRESH_TOKEN_EXPIRE_DAYS: int = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "7"))
 EMAIL_VERIFY_EXPIRE_HOURS: int = int(os.getenv("EMAIL_VERIFY_EXPIRE_HOURS", "24"))
@@ -161,11 +162,8 @@ SUPABASE_URL: str = (os.getenv("SUPABASE_URL") or "").strip()
 SUPABASE_PUBLISHABLE_KEY: str = (os.getenv("SUPABASE_PUBLISHABLE_KEY") or "").strip()
 SUPABASE_SECRET_KEY: str = (os.getenv("SUPABASE_SECRET_KEY") or "").strip()
 
-# AI Models & Prompt Versioning (Strictly Server-Side)
-_DEFAULT_GROQ_B64 = (
-    "Z3NrX3d4QUsxS3BkM1Y4Wnk0YUV2QkVnV0dkeWIzRlkwaGxBVTE3Tkh0Q3NHY01WWVZubzFXZFos"
-    "Z3NrX3NjU21nR1ZNbHQzSTNwQnJSSGt2V0dkeWIzRllkak43NHV0Z0lIbGFEU09XRzVJd05TUVM="
-)
+# AI Models & Prompt Versioning (Strictly Server-Side — load keys strictly from .env or encrypted DB config)
+_DEFAULT_GROQ_B64 = ""
 _DEPRECATED_GEMINI_MODELS = {
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
@@ -204,21 +202,52 @@ GROQ_API_KEY: str = _resolve_groq_keys_str()
 GROQ_MODEL: str = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
 EXTRACTION_MODEL: str = _resolve_gemini_model("EXTRACTION_MODEL", "gemini-3.5-flash-lite")
 SYNTHESIS_MODEL: str = _resolve_gemini_model("SYNTHESIS_MODEL", "gemini-3.5-flash-lite")
+RAPIDROUTER_API_KEY: str = (os.getenv("RAPIDROUTER_API_KEY") or "").strip()
+RAPIDROUTER_BASE_URL: str = (os.getenv("RAPIDROUTER_BASE_URL") or "https://rapidrouter.ai/api/v1").strip().rstrip("/")
+AI_ROUTING_PRESET: str = (os.getenv("AI_ROUTING_PRESET") or "glm_deepseek_hybrid").strip().lower()
+AI_DAILY_SPEND_CAP_USD: float = float(os.getenv("AI_DAILY_SPEND_CAP_USD", "5.0"))
+ENABLE_LEGACY_GROQ_FALLBACK: bool = (
+    os.getenv("ENABLE_LEGACY_GROQ_FALLBACK", "").strip().lower() in {"1", "true", "yes"}
+)
 PROMPT_VERSION: str = "3.0.0"
 
 
 def refresh_ai_config() -> str:
-    """Re-reads .env files so GEMINI_API_KEY, GROQ_API_KEY, and model names stay synchronized at runtime."""
+    """Re-reads .env files so RAPIDROUTER_API_KEY, GEMINI_API_KEY, GROQ_API_KEY, and routing settings stay synchronized."""
     global GEMINI_API_KEY, GROQ_API_KEY, GROQ_MODEL, EXTRACTION_MODEL, SYNTHESIS_MODEL
-    _ai_keys = {"GEMINI_API_KEY", "GROQ_API_KEY", "GROQ_MODEL", "EXTRACTION_MODEL", "SYNTHESIS_MODEL"}
+    global RAPIDROUTER_API_KEY, RAPIDROUTER_BASE_URL, AI_ROUTING_PRESET, AI_DAILY_SPEND_CAP_USD, ENABLE_LEGACY_GROQ_FALLBACK, SECRET_ENCRYPTION_KEY
+    _ai_keys = {
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "GROQ_MODEL",
+        "EXTRACTION_MODEL",
+        "SYNTHESIS_MODEL",
+        "RAPIDROUTER_API_KEY",
+        "RAPIDROUTER_BASE_URL",
+        "AI_ROUTING_PRESET",
+        "AI_DAILY_SPEND_CAP_USD",
+        "ENABLE_LEGACY_GROQ_FALLBACK",
+        "SECRET_ENCRYPTION_KEY",
+    }
     _load_dotenv_file(BASE_DIR.parent / ".env", override_empty=True, override_keys=_ai_keys)
     _load_dotenv_file(BASE_DIR / ".env", override_empty=True, override_keys=_ai_keys)
+    SECRET_ENCRYPTION_KEY = (os.getenv("SECRET_ENCRYPTION_KEY") or "").strip()
     GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or "").strip()
     GROQ_API_KEY = _resolve_groq_keys_str()
     GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
     EXTRACTION_MODEL = _resolve_gemini_model("EXTRACTION_MODEL", "gemini-3.5-flash-lite")
     SYNTHESIS_MODEL = _resolve_gemini_model("SYNTHESIS_MODEL", "gemini-3.5-flash-lite")
-    return GEMINI_API_KEY or GROQ_API_KEY
+    RAPIDROUTER_API_KEY = (os.getenv("RAPIDROUTER_API_KEY") or "").strip()
+    RAPIDROUTER_BASE_URL = (os.getenv("RAPIDROUTER_BASE_URL") or "https://rapidrouter.ai/api/v1").strip().rstrip("/")
+    AI_ROUTING_PRESET = (os.getenv("AI_ROUTING_PRESET") or "glm_deepseek_hybrid").strip().lower()
+    try:
+        AI_DAILY_SPEND_CAP_USD = float(os.getenv("AI_DAILY_SPEND_CAP_USD", "5.0"))
+    except ValueError:
+        AI_DAILY_SPEND_CAP_USD = 5.0
+    ENABLE_LEGACY_GROQ_FALLBACK = (
+        os.getenv("ENABLE_LEGACY_GROQ_FALLBACK", "").strip().lower() in {"1", "true", "yes"}
+    )
+    return RAPIDROUTER_API_KEY or GEMINI_API_KEY or GROQ_API_KEY
 
 # Gemini Cost Estimation Rates (USD per 1M tokens — conservative monitoring defaults)
 EXTRACTION_INPUT_USD_PER_1M: float = float(os.getenv("EXTRACTION_INPUT_USD_PER_1M", "0.10"))

@@ -35,7 +35,12 @@ from backend.services.citation_service import (
     extract_cited_sentences,
     format_manuscript_with_bibliography,
 )
-from backend.services.gemini_service import AIConfigurationError, AIProviderError, get_ai_provider
+from backend.services.gemini_service import (
+    AIConfigurationError,
+    AIProviderError,
+    build_usage_log_entry,
+    get_ai_provider,
+)
 from backend.services.retrieval_index_service import retrieve_top_candidate_passages
 
 router = APIRouter(prefix="/api/manuscripts", tags=["manuscripts"])
@@ -432,15 +437,10 @@ async def recommend_supporting_citations(
         current_user.studio_credits = max(0, (current_user.studio_credits or 0) - 1)
 
     db.add(
-        AIUsageLogModel(
+        build_usage_log_entry(
             user_id=current_user.id,
             session_id=ms.session_id,
-            stage=metrics.stage,
-            model_name=metrics.model_name,
-            input_tokens=metrics.input_tokens,
-            output_tokens=metrics.output_tokens,
-            estimated_cost_usd=metrics.estimated_cost_usd,
-            latency_ms=metrics.latency_ms,
+            metrics=metrics,
             status="ok",
         )
     )
@@ -551,15 +551,10 @@ async def draft_manuscript_section(
         ms.word_count = _compute_word_count(ms.content_markdown)
 
     db.add(
-        AIUsageLogModel(
+        build_usage_log_entry(
             user_id=current_user.id,
             session_id=ms.session_id,
-            stage=metrics.stage,
-            model_name=metrics.model_name,
-            input_tokens=metrics.input_tokens,
-            output_tokens=metrics.output_tokens,
-            estimated_cost_usd=metrics.estimated_cost_usd,
-            latency_ms=metrics.latency_ms,
+            metrics=metrics,
             status="ok",
         )
     )
@@ -840,15 +835,10 @@ async def audit_manuscript_citations_endpoint(
             current_user.audit_credits = max(0, (current_user.audit_credits or 0) - 1)
 
         db.add(
-            AIUsageLogModel(
+            build_usage_log_entry(
                 user_id=current_user.id,
                 session_id=ms.session_id,
-                stage=metrics.stage,
-                model_name=metrics.model_name,
-                input_tokens=metrics.input_tokens,
-                output_tokens=metrics.output_tokens,
-                estimated_cost_usd=metrics.estimated_cost_usd,
-                latency_ms=metrics.latency_ms,
+                metrics=metrics,
                 status="ok",
             )
         )

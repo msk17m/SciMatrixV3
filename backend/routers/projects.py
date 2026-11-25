@@ -30,7 +30,12 @@ from backend.models import (
 from backend.security import get_client_ip, get_current_user, rate_limiter, record_audit_log
 from backend.services.billing_service import get_active_subscription, reserve_session_entitlement
 from backend.services.citation_service import generate_cite_key, parse_bibtex_or_ris
-from backend.services.gemini_service import AIConfigurationError, AIProviderError, get_ai_provider
+from backend.services.gemini_service import (
+    AIConfigurationError,
+    AIProviderError,
+    build_usage_log_entry,
+    get_ai_provider,
+)
 from backend.services.pdf_service import (
     process_and_trim_pdf_bytes,
     read_upload_bounded,
@@ -402,15 +407,10 @@ async def generate_project_blueprint(
 
     proj.subtopics_json = json.dumps(normalized_buckets, ensure_ascii=False)
     db.add(
-        AIUsageLogModel(
+        build_usage_log_entry(
             user_id=current_user.id,
             session_id=None,
-            stage=metrics.stage,
-            model_name=metrics.model_name,
-            input_tokens=metrics.input_tokens,
-            output_tokens=metrics.output_tokens,
-            estimated_cost_usd=metrics.estimated_cost_usd,
-            latency_ms=metrics.latency_ms,
+            metrics=metrics,
             status="ok",
         )
     )
@@ -563,15 +563,11 @@ async def run_project_meta_synthesis(
 
     proj.meta_synthesis_json = json.dumps(meta_syn, ensure_ascii=False)
     db.add(
-        AIUsageLogModel(
+        build_usage_log_entry(
             user_id=current_user.id,
             session_id=None,
-            stage="meta_synthesis",
-            model_name=metrics.model_name,
-            input_tokens=metrics.input_tokens,
-            output_tokens=metrics.output_tokens,
-            estimated_cost_usd=metrics.estimated_cost_usd,
-            latency_ms=metrics.latency_ms,
+            metrics=metrics,
+            stage_override="meta_synthesis",
             status="ok",
         )
     )
@@ -1535,15 +1531,10 @@ async def ai_allocate_project_sections(
     proj.subtopics_json = json.dumps(stored_sections, ensure_ascii=False)
     proj.ai_allocations_used = cur_used + 1
     db.add(
-        AIUsageLogModel(
+        build_usage_log_entry(
             user_id=current_user.id,
             session_id=None,
-            stage=metrics.stage,
-            model_name=metrics.model_name,
-            input_tokens=metrics.input_tokens,
-            output_tokens=metrics.output_tokens,
-            estimated_cost_usd=metrics.estimated_cost_usd,
-            latency_ms=metrics.latency_ms,
+            metrics=metrics,
             status="ok",
         )
     )

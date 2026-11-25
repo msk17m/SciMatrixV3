@@ -30,7 +30,7 @@ from backend.security import (
     validate_password_strength,
     verify_password,
 )
-from backend.services.gemini_service import AIProviderError, get_ai_provider
+from backend.services.gemini_service import AIProviderError, build_usage_log_entry, get_ai_provider
 from backend.services.payu_service import validate_indian_mobile
 from backend.services.storage_service import get_storage
 from backend.services.subscription_service import revoke_active_mandates_for_user_deletion
@@ -227,15 +227,10 @@ async def verify_student_status(
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
         db.add(
-            AIUsageLogModel(
+            build_usage_log_entry(
                 user_id=current_user.id,
                 session_id=None,
-                stage=metrics.stage,
-                model_name=metrics.model_name,
-                input_tokens=metrics.input_tokens,
-                output_tokens=metrics.output_tokens,
-                estimated_cost_usd=metrics.estimated_cost_usd,
-                latency_ms=metrics.latency_ms,
+                metrics=metrics,
                 status="ok",
             )
         )

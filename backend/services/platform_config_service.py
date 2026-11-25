@@ -1,11 +1,14 @@
 """Dynamic Server-Authoritative Platform Pricing, Package Entitlements, Feature Flags & Quota Configuration."""
 
+import base64
 from copy import deepcopy
+import hashlib
 import json
 import logging
 import threading
 from typing import Any, Dict, Optional
 
+from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy.orm import Session
 
 from backend import config
@@ -48,6 +51,9 @@ _CONFIG_KEY_PRICING = "pricing_overrides"
 _CONFIG_KEY_FEATURES = "feature_flags"
 _CONFIG_KEY_QUOTAS = "quota_limits"
 _CONFIG_KEY_BANNER = "announcement_banner"
+_CONFIG_KEY_AI_ROUTER = "ai_router_config"
+
+VALID_AI_PRESETS = ("economy", "balanced", "glm_deepseek_hybrid", "premium")
 
 _LEGACY_VISIBLE_CODES = {
     "free_trial",
@@ -414,6 +420,202 @@ def update_platform_features_and_limits(
     return get_effective_catalog(db=db, include_disabled=True)
 
 
+_ENC_PREFIX = "enc:v1:"
+
+
+def _get_fernet() -> Fernet:
+    """Derives a 32-byte Fernet encryption key from SECRET_ENCRYPTION_KEY (or JWT_SECRET_KEY)."""
+    secret_material = (getattr(config, "SECRET_ENCRYPTION_KEY", "") or config.JWT_SECRET_KEY or "").encode("utf-8")
+    digest = hashlib.sha256(secret_material).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def encrypt_secret_value(plaintext: str) -> str:
+    cleaned = (plaintext or "").strip()
+    if not cleaned:
+        return ""
+    token = _get_fernet().encrypt(cleaned.encode("utf-8")).decode("ascii")
+    return f"{_ENC_PREFIX}{token}"
+
+
+def decrypt_secret_value(stored: Optional[str]) -> str:
+    raw = str(stored or "").strip()
+    if not raw:
+        return ""
+    if not raw.startswith(_ENC_PREFIX):
+        return raw
+    cipher_part = raw[len(_ENC_PREFIX):]
+    try:
+        return _get_fernet().decrypt(cipher_part.encode("ascii")).decode("utf-8").strip()
+    except InvalidToken:
+        logger.warning("Failed to decrypt stored AI router secret (encryption key mismatch); falling back to env if configured.")
+        return ""
+
+
+def mask_api_key(raw_key: Optional[str]) -> str:
+    """Returns a non-sensitive masked preview of an API key (e.g., sk-rr-...9f2a)."""
+    cleaned = (raw_key or "").strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= 10:
+        return "*" * len(cleaned)
+    return f"{cleaned[:6]}...{cleaned[-4:]}"
+
+
+def get_ai_router_settings(db: Optional[Session] = None) -> Dict[str, Any]:
+    """Returns server-authoritative RapidRouter preset, key status, spend cap, and stage overrides."""
+    own_db = False
+    if db is None:
+        db = SessionLocal()
+        own_db = True
+
+    stored: Dict[str, Any] = {}
+    try:
+        row = db.query(PlatformConfigModel).filter(PlatformConfigModel.key == _CONFIG_KEY_AI_ROUTER).first()
+        if row and row.value_json:
+            parsed = _safe_json_loads(row.value_json, {})
+            if isinstance(parsed, dict):
+                stored = parsed
+    except Exception as exc:
+        logger.debug("Falling back to default AI router settings: %s", exc)
+    finally:
+        if own_db:
+            db.close()
+
+    default_preset = (config.AI_ROUTING_PRESET or "glm_deepseek_hybrid").strip().lower()
+    if default_preset not in VALID_AI_PRESETS:
+        default_preset = "glm_deepseek_hybrid"
+
+    preset = str(stored.get("preset") or default_preset).strip().lower()
+    if preset not in VALID_AI_PRESETS:
+        preset = default_preset
+
+    raw_cap = stored.get("daily_spend_cap_usd")
+    try:
+        daily_cap = float(raw_cap if raw_cap is not None else config.AI_DAILY_SPEND_CAP_USD)
+    except (TypeError, ValueError):
+        daily_cap = float(config.AI_DAILY_SPEND_CAP_USD)
+    daily_cap = max(0.0, min(daily_cap, 10000.0))
+
+    raw_fallback = stored.get("enable_legacy_groq_fallback")
+    enable_groq_fallback = (
+        bool(raw_fallback) if raw_fallback is not None else bool(config.ENABLE_LEGACY_GROQ_FALLBACK)
+    )
+
+    base_url = str(stored.get("rapidrouter_base_url") or config.RAPIDROUTER_BASE_URL or "https://rapidrouter.ai/api/v1").strip().rstrip("/")
+    db_key = decrypt_secret_value(stored.get("rapidrouter_api_key_enc") or stored.get("rapidrouter_api_key"))
+    env_key = (config.RAPIDROUTER_API_KEY or "").strip()
+    effective_key = db_key or env_key
+    key_source = "admin_db" if db_key else ("env" if env_key else "missing")
+
+    raw_overrides = stored.get("stage_overrides")
+    stage_overrides: Dict[str, Dict[str, Any]] = raw_overrides if isinstance(raw_overrides, dict) else {}
+
+    return {
+        "preset": preset,
+        "daily_spend_cap_usd": round(daily_cap, 4),
+        "enable_legacy_groq_fallback": enable_groq_fallback,
+        "rapidrouter_base_url": base_url,
+        "rapidrouter_api_key": effective_key,
+        "has_db_key_override": bool(db_key),
+        "key_source": key_source,
+        "masked_key": mask_api_key(effective_key),
+        "stage_overrides": stage_overrides,
+    }
+
+
+def update_ai_router_settings(
+    db: Session,
+    payload: Dict[str, Any],
+    admin_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validates and persists dynamic RapidRouter configuration into PlatformConfigModel."""
+    current = get_ai_router_settings(db=db)
+    row = db.query(PlatformConfigModel).filter(PlatformConfigModel.key == _CONFIG_KEY_AI_ROUTER).first()
+    existing_raw = _safe_json_loads(row.value_json, {}) if (row and row.value_json) else {}
+    if not isinstance(existing_raw, dict):
+        existing_raw = {}
+
+    next_cfg: Dict[str, Any] = dict(existing_raw)
+
+    if "preset" in payload and payload["preset"] is not None:
+        preset_val = str(payload["preset"]).strip().lower()
+        if preset_val not in VALID_AI_PRESETS:
+            raise ValueError(f"Unsupported AI routing preset: {preset_val}")
+        next_cfg["preset"] = preset_val
+    elif "preset" not in next_cfg:
+        next_cfg["preset"] = current["preset"]
+
+    if "daily_spend_cap_usd" in payload and payload["daily_spend_cap_usd"] is not None:
+        cap_val = float(payload["daily_spend_cap_usd"])
+        if cap_val < 0 or cap_val > 10000:
+            raise ValueError("daily_spend_cap_usd must be between 0 and 10000.")
+        next_cfg["daily_spend_cap_usd"] = round(cap_val, 4)
+
+    if "enable_legacy_groq_fallback" in payload and payload["enable_legacy_groq_fallback"] is not None:
+        next_cfg["enable_legacy_groq_fallback"] = bool(payload["enable_legacy_groq_fallback"])
+
+    if "rapidrouter_base_url" in payload and payload["rapidrouter_base_url"] is not None:
+        url_val = str(payload["rapidrouter_base_url"]).strip().rstrip("/")
+        if url_val and not (url_val.startswith("https://") or url_val.startswith("http://")):
+            raise ValueError("rapidrouter_base_url must be a valid HTTP(S) URL.")
+        if url_val:
+            next_cfg["rapidrouter_base_url"] = url_val
+
+    if "rapidrouter_api_key" in payload and payload["rapidrouter_api_key"] is not None:
+        raw_in_key = str(payload["rapidrouter_api_key"]).strip()
+        next_cfg.pop("rapidrouter_api_key", None)
+        if raw_in_key in {"__CLEAR__", "CLEAR"} or raw_in_key == "":
+            next_cfg.pop("rapidrouter_api_key_enc", None)
+        elif "..." not in raw_in_key and not set(raw_in_key) == {"*"}:
+            if len(raw_in_key) < 8:
+                raise ValueError("RapidRouter API key appears too short.")
+            next_cfg["rapidrouter_api_key_enc"] = encrypt_secret_value(raw_in_key)
+
+    if payload.get("reset_stage_overrides"):
+        next_cfg["stage_overrides"] = {}
+    elif "stage_overrides" in payload and isinstance(payload["stage_overrides"], dict):
+        merged_ov = dict(next_cfg.get("stage_overrides") or {})
+        for st_name, st_val in payload["stage_overrides"].items():
+            if not isinstance(st_val, dict):
+                continue
+            clean_st: Dict[str, Any] = {}
+            if st_val.get("primary_model"):
+                clean_st["primary_model"] = str(st_val["primary_model"]).strip()[:128]
+            if isinstance(st_val.get("fallback_models"), list):
+                clean_st["fallback_models"] = [
+                    str(m).strip()[:128] for m in st_val["fallback_models"] if str(m).strip()
+                ][:5]
+            elif isinstance(st_val.get("fallback_models"), str):
+                clean_st["fallback_models"] = [
+                    m.strip()[:128] for m in st_val["fallback_models"].split(",") if m.strip()
+                ][:5]
+            for int_k, (lo, hi) in (
+                ("max_input_chars", (400, 120000)),
+                ("max_output_tokens", (64, 16000)),
+                ("reasoning_max_output_tokens", (128, 32000)),
+            ):
+                if st_val.get(int_k) is not None and st_val.get(int_k) != "":
+                    ival = int(st_val[int_k])
+                    clean_st[int_k] = max(lo, min(ival, hi))
+            for fl_k, (flo, fhi) in (
+                ("max_prompt_usd_per_m", (0.01, 50.0)),
+                ("max_completion_usd_per_m", (0.01, 100.0)),
+            ):
+                if st_val.get(fl_k) is not None and st_val.get(fl_k) != "":
+                    fval = float(st_val[fl_k])
+                    clean_st[fl_k] = round(max(flo, min(fval, fhi)), 4)
+            if clean_st:
+                merged_ov[str(st_name).strip()] = clean_st
+            else:
+                merged_ov.pop(str(st_name).strip(), None)
+        next_cfg["stage_overrides"] = merged_ov
+
+    _upsert_config_row(db, _CONFIG_KEY_AI_ROUTER, next_cfg, admin_user_id)
+    db.flush()
+    return get_ai_router_settings(db=db)
+
+
 def reset_platform_config(db: Session, admin_user_id: Optional[str] = None) -> Dict[str, Any]:
     """Clears all dynamic admin overrides back to factory defaults."""
     db.query(PlatformConfigModel).filter(
@@ -424,3 +626,199 @@ def reset_platform_config(db: Session, admin_user_id: Optional[str] = None) -> D
     db.flush()
     invalidate_platform_config_cache()
     return get_effective_catalog(db=db, include_disabled=True)
+
+
+_ENC_PREFIX = "enc:v1:"
+
+
+def _get_fernet() -> Fernet:
+    """Derives a 32-byte Fernet encryption key from SECRET_ENCRYPTION_KEY (or JWT_SECRET_KEY)."""
+    secret_material = (getattr(config, "SECRET_ENCRYPTION_KEY", "") or config.JWT_SECRET_KEY or "").encode("utf-8")
+    digest = hashlib.sha256(secret_material).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def encrypt_secret_value(plaintext: str) -> str:
+    cleaned = (plaintext or "").strip()
+    if not cleaned:
+        return ""
+    token = _get_fernet().encrypt(cleaned.encode("utf-8")).decode("ascii")
+    return f"{_ENC_PREFIX}{token}"
+
+
+def decrypt_secret_value(stored: Optional[str]) -> str:
+    raw = str(stored or "").strip()
+    if not raw:
+        return ""
+    if not raw.startswith(_ENC_PREFIX):
+        return raw
+    cipher_part = raw[len(_ENC_PREFIX):]
+    try:
+        return _get_fernet().decrypt(cipher_part.encode("ascii")).decode("utf-8").strip()
+    except InvalidToken:
+        logger.warning("Failed to decrypt stored AI router secret (encryption key mismatch); falling back to env if configured.")
+        return ""
+
+
+def mask_api_key(raw_key: Optional[str]) -> str:
+    """Returns a non-sensitive masked preview of an API key (e.g., sk-rr-...9f2a)."""
+    cleaned = (raw_key or "").strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= 10:
+        return "*" * len(cleaned)
+    return f"{cleaned[:6]}...{cleaned[-4:]}"
+
+
+def get_ai_router_settings(db: Optional[Session] = None) -> Dict[str, Any]:
+    """Returns server-authoritative RapidRouter preset, key status, spend cap, and stage overrides."""
+    own_db = False
+    if db is None:
+        db = SessionLocal()
+        own_db = True
+
+    stored: Dict[str, Any] = {}
+    try:
+        row = db.query(PlatformConfigModel).filter(PlatformConfigModel.key == _CONFIG_KEY_AI_ROUTER).first()
+        if row and row.value_json:
+            parsed = _safe_json_loads(row.value_json, {})
+            if isinstance(parsed, dict):
+                stored = parsed
+    except Exception as exc:
+        logger.debug("Falling back to default AI router settings: %s", exc)
+    finally:
+        if own_db:
+            db.close()
+
+    default_preset = (config.AI_ROUTING_PRESET or "glm_deepseek_hybrid").strip().lower()
+    if default_preset not in VALID_AI_PRESETS:
+        default_preset = "glm_deepseek_hybrid"
+
+    preset = str(stored.get("preset") or default_preset).strip().lower()
+    if preset not in VALID_AI_PRESETS:
+        preset = default_preset
+
+    raw_cap = stored.get("daily_spend_cap_usd")
+    try:
+        daily_cap = float(raw_cap if raw_cap is not None else config.AI_DAILY_SPEND_CAP_USD)
+    except (TypeError, ValueError):
+        daily_cap = float(config.AI_DAILY_SPEND_CAP_USD)
+    daily_cap = max(0.0, min(daily_cap, 10000.0))
+
+    raw_fallback = stored.get("enable_legacy_groq_fallback")
+    enable_groq_fallback = (
+        bool(raw_fallback) if raw_fallback is not None else bool(config.ENABLE_LEGACY_GROQ_FALLBACK)
+    )
+
+    base_url = str(stored.get("rapidrouter_base_url") or config.RAPIDROUTER_BASE_URL or "https://rapidrouter.ai/api/v1").strip().rstrip("/")
+    db_key = decrypt_secret_value(stored.get("rapidrouter_api_key_enc") or stored.get("rapidrouter_api_key"))
+    env_key = (config.RAPIDROUTER_API_KEY or "").strip()
+    effective_key = db_key or env_key
+    key_source = "admin_db" if db_key else ("env" if env_key else "missing")
+
+    raw_overrides = stored.get("stage_overrides")
+    stage_overrides: Dict[str, Dict[str, Any]] = raw_overrides if isinstance(raw_overrides, dict) else {}
+
+    return {
+        "preset": preset,
+        "daily_spend_cap_usd": round(daily_cap, 4),
+        "enable_legacy_groq_fallback": enable_groq_fallback,
+        "rapidrouter_base_url": base_url,
+        "rapidrouter_api_key": effective_key,
+        "has_db_key_override": bool(db_key),
+        "key_source": key_source,
+        "masked_key": mask_api_key(effective_key),
+        "stage_overrides": stage_overrides,
+    }
+
+
+def update_ai_router_settings(
+    db: Session,
+    payload: Dict[str, Any],
+    admin_user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validates and persists dynamic RapidRouter configuration into PlatformConfigModel."""
+    current = get_ai_router_settings(db=db)
+    row = db.query(PlatformConfigModel).filter(PlatformConfigModel.key == _CONFIG_KEY_AI_ROUTER).first()
+    existing_raw = _safe_json_loads(row.value_json, {}) if (row and row.value_json) else {}
+    if not isinstance(existing_raw, dict):
+        existing_raw = {}
+
+    next_cfg: Dict[str, Any] = dict(existing_raw)
+
+    if "preset" in payload and payload["preset"] is not None:
+        preset_val = str(payload["preset"]).strip().lower()
+        if preset_val not in VALID_AI_PRESETS:
+            raise ValueError(f"Unsupported AI routing preset: {preset_val}")
+        next_cfg["preset"] = preset_val
+    elif "preset" not in next_cfg:
+        next_cfg["preset"] = current["preset"]
+
+    if "daily_spend_cap_usd" in payload and payload["daily_spend_cap_usd"] is not None:
+        cap_val = float(payload["daily_spend_cap_usd"])
+        if cap_val < 0 or cap_val > 10000:
+            raise ValueError("daily_spend_cap_usd must be between 0 and 10000.")
+        next_cfg["daily_spend_cap_usd"] = round(cap_val, 4)
+
+    if "enable_legacy_groq_fallback" in payload and payload["enable_legacy_groq_fallback"] is not None:
+        next_cfg["enable_legacy_groq_fallback"] = bool(payload["enable_legacy_groq_fallback"])
+
+    if "rapidrouter_base_url" in payload and payload["rapidrouter_base_url"] is not None:
+        url_val = str(payload["rapidrouter_base_url"]).strip().rstrip("/")
+        if url_val and not (url_val.startswith("https://") or url_val.startswith("http://")):
+            raise ValueError("rapidrouter_base_url must be a valid HTTP(S) URL.")
+        if url_val:
+            next_cfg["rapidrouter_base_url"] = url_val
+
+    if "rapidrouter_api_key" in payload and payload["rapidrouter_api_key"] is not None:
+        raw_in_key = str(payload["rapidrouter_api_key"]).strip()
+        next_cfg.pop("rapidrouter_api_key", None)
+        if raw_in_key in {"__CLEAR__", "CLEAR"} or raw_in_key == "":
+            next_cfg.pop("rapidrouter_api_key_enc", None)
+        elif "..." not in raw_in_key and not set(raw_in_key) == {"*"}:
+            if len(raw_in_key) < 8:
+                raise ValueError("RapidRouter API key appears too short.")
+            next_cfg["rapidrouter_api_key_enc"] = encrypt_secret_value(raw_in_key)
+
+    if payload.get("reset_stage_overrides"):
+        next_cfg["stage_overrides"] = {}
+    elif "stage_overrides" in payload and isinstance(payload["stage_overrides"], dict):
+        merged_ov = dict(next_cfg.get("stage_overrides") or {})
+        for st_name, st_val in payload["stage_overrides"].items():
+            if not isinstance(st_val, dict):
+                continue
+            clean_st: Dict[str, Any] = {}
+            if st_val.get("primary_model"):
+                clean_st["primary_model"] = str(st_val["primary_model"]).strip()[:128]
+            if isinstance(st_val.get("fallback_models"), list):
+                clean_st["fallback_models"] = [
+                    str(m).strip()[:128] for m in st_val["fallback_models"] if str(m).strip()
+                ][:5]
+            elif isinstance(st_val.get("fallback_models"), str):
+                clean_st["fallback_models"] = [
+                    m.strip()[:128] for m in st_val["fallback_models"].split(",") if m.strip()
+                ][:5]
+            for int_k, (lo, hi) in (
+                ("max_input_chars", (400, 120000)),
+                ("max_output_tokens", (64, 16000)),
+                ("reasoning_max_output_tokens", (128, 32000)),
+            ):
+                if st_val.get(int_k) is not None and st_val.get(int_k) != "":
+                    ival = int(st_val[int_k])
+                    clean_st[int_k] = max(lo, min(ival, hi))
+            for fl_k, (flo, fhi) in (
+                ("max_prompt_usd_per_m", (0.01, 50.0)),
+                ("max_completion_usd_per_m", (0.01, 100.0)),
+            ):
+                if st_val.get(fl_k) is not None and st_val.get(fl_k) != "":
+                    fval = float(st_val[fl_k])
+                    clean_st[fl_k] = round(max(flo, min(fval, fhi)), 4)
+            if clean_st:
+                merged_ov[str(st_name).strip()] = clean_st
+            else:
+                merged_ov.pop(str(st_name).strip(), None)
+        next_cfg["stage_overrides"] = merged_ov
+
+    _upsert_config_row(db, _CONFIG_KEY_AI_ROUTER, next_cfg, admin_user_id)
+    db.flush()
+    return get_ai_router_settings(db=db)

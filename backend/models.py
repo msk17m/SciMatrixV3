@@ -356,8 +356,8 @@ class SessionModel(Base):
 
     # AI model & token telemetry
     prompt_version = Column(String(32), nullable=True)
-    extraction_model = Column(String(64), nullable=True)
-    synthesis_model = Column(String(64), nullable=True)
+    extraction_model = Column(String(128), nullable=True)
+    synthesis_model = Column(String(128), nullable=True)
     total_input_tokens = Column(Integer, nullable=False, default=0)
     total_output_tokens = Column(Integer, nullable=False, default=0)
     estimated_cost_usd = Column(Float, nullable=False, default=0.0)
@@ -564,11 +564,16 @@ class AIUsageLogModel(Base):
     user_id = Column(String(64), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     session_id = Column(String(64), ForeignKey("sessions.id", ondelete="SET NULL"), nullable=True, index=True)
     stage = Column(String(32), nullable=False)  # matrix | relation | synthesis | hypothesis | stress_test | resynthesize
-    model_name = Column(String(64), nullable=False)
+    model_name = Column(String(128), nullable=False)
+    provider_name = Column(String(64), nullable=True)
     input_tokens = Column(Integer, nullable=False, default=0)
+    cached_tokens = Column(Integer, nullable=False, default=0)
     output_tokens = Column(Integer, nullable=False, default=0)
+    reasoning_tokens = Column(Integer, nullable=False, default=0)
     estimated_cost_usd = Column(Float, nullable=False, default=0.0)
     latency_ms = Column(Integer, nullable=False, default=0)
+    fallbacks_tried = Column(Integer, nullable=False, default=0)
+    healing_applied = Column(Boolean, nullable=False, default=False)
     status = Column(String(24), nullable=False, default="ok")
     error_detail = Column(String(512), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)

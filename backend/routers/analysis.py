@@ -38,7 +38,12 @@ from backend.services.gemini_service import (
     AIConfigurationError,
     AIProviderError,
     AIUsageMetrics,
+    build_usage_log_entry,
     get_ai_provider,
+)
+from backend.services.model_router_service import (
+    confidential_ai_context,
+    has_rapidrouter_configured,
 )
 from backend.services.pdf_visual_service import extract_pdf_visual_manifest, tag_visuals_for_matrix
 from backend.services.quote_verifier import verify_and_filter_matrix
@@ -425,15 +430,10 @@ def serialize_session_results(session_obj: SessionModel) -> Dict[str, Any]:
 
 def _record_usage(db: Session, session_obj: SessionModel, metrics: AIUsageMetrics) -> None:
     db.add(
-        AIUsageLogModel(
+        build_usage_log_entry(
             user_id=session_obj.user_id,
             session_id=session_obj.id,
-            stage=metrics.stage,
-            model_name=metrics.model_name,
-            input_tokens=metrics.input_tokens,
-            output_tokens=metrics.output_tokens,
-            estimated_cost_usd=metrics.estimated_cost_usd,
-            latency_ms=metrics.latency_ms,
+            metrics=metrics,
             status="ok",
         )
     )
@@ -504,9 +504,15 @@ async def _run_pipeline_task(session_id: str, run_stress_test: bool) -> Dict[str
             init_db.close()
 
         completed_count = 0
+        has_rr = has_rapidrouter_configured()
         has_gemini = bool((config.GEMINI_API_KEY or "").strip())
         is_test_env = config.APP_ENV == "test"
-        concurrency = 3 if (has_gemini or is_test_env) else max(1, min(2, len(config.get_groq_api_keys()) or 1))
+        if has_rr and not is_test_env:
+            concurrency = 6
+        elif has_gemini or is_test_env:
+            concurrency = 3
+        else:
+            concurrency = max(1, min(2, len(config.get_groq_api_keys()) or 1))
         sem = asyncio.Semaphore(concurrency)
         usage_accum: List[AIUsageMetrics] = []
 
@@ -585,49 +591,50 @@ async def _run_pipeline_task(session_id: str, run_stress_test: bool) -> Dict[str
 
                 try:
                     fresh_full_public_extract = False
-                    if cached_matrix_str:
-                        matrix_dict = json.loads(cached_matrix_str)
-                        if cached_topic != session_topic:
+                    with confidential_ai_context(session_is_confidential or p_is_confidential):
+                        if cached_matrix_str:
+                            matrix_dict = json.loads(cached_matrix_str)
+                            if cached_topic != session_topic:
+                                rel_text, rel_metrics = await provider.refresh_relation_to_topic(matrix_dict, session_topic)
+                                matrix_dict["relation_to_topic"] = rel_text
+                                async with lock:
+                                    usage_accum.append(rel_metrics)
+                            matrix_dict = verify_and_filter_matrix(matrix_dict, page_texts, mode=session_mode)
+                        elif global_cached_core_str:
+                            matrix_dict = json.loads(global_cached_core_str)
                             rel_text, rel_metrics = await provider.refresh_relation_to_topic(matrix_dict, session_topic)
                             matrix_dict["relation_to_topic"] = rel_text
                             async with lock:
                                 usage_accum.append(rel_metrics)
-                        matrix_dict = verify_and_filter_matrix(matrix_dict, page_texts, mode=session_mode)
-                    elif global_cached_core_str:
-                        matrix_dict = json.loads(global_cached_core_str)
-                        rel_text, rel_metrics = await provider.refresh_relation_to_topic(matrix_dict, session_topic)
-                        matrix_dict["relation_to_topic"] = rel_text
-                        async with lock:
-                            usage_accum.append(rel_metrics)
-                        matrix_dict = verify_and_filter_matrix(matrix_dict, page_texts, mode=session_mode)
-                    else:
-                        if not has_gemini and not is_test_env:
-                            await asyncio.sleep(0.35)
-                        has_pdf = bool(storage_key and storage.exists(storage_key))
-                        if has_pdf:
-                            with storage.local_path(storage_key) as local_pdf_path:
+                            matrix_dict = verify_and_filter_matrix(matrix_dict, page_texts, mode=session_mode)
+                        else:
+                            if not has_rr and not has_gemini and not is_test_env:
+                                await asyncio.sleep(0.35)
+                            has_pdf = bool(storage_key and storage.exists(storage_key))
+                            if has_pdf:
+                                with storage.local_path(storage_key) as local_pdf_path:
+                                    matrix_dict, ext_metrics = await provider.extract_matrix(
+                                        pdf_path=local_pdf_path,
+                                        filename=fname,
+                                        page_texts=page_texts,
+                                        topic=session_topic,
+                                        mode=session_mode,
+                                    )
+                            elif page_texts and sum(len(t) for t in page_texts.values()) > 50:
+                                logger.info("PDF binary not found on local disk for '%s'; falling back to stored page texts.", fname)
                                 matrix_dict, ext_metrics = await provider.extract_matrix(
-                                    pdf_path=local_pdf_path,
+                                    pdf_path=None,
                                     filename=fname,
                                     page_texts=page_texts,
                                     topic=session_topic,
                                     mode=session_mode,
                                 )
-                        elif page_texts and sum(len(t) for t in page_texts.values()) > 50:
-                            logger.info("PDF binary not found on local disk for '%s'; falling back to stored page texts.", fname)
-                            matrix_dict, ext_metrics = await provider.extract_matrix(
-                                pdf_path=None,
-                                filename=fname,
-                                page_texts=page_texts,
-                                topic=session_topic,
-                                mode=session_mode,
-                            )
-                        else:
-                            raise FileNotFoundError(f"PDF binary unavailable for '{fname}'. Re-upload the PDF.")
-                        async with lock:
-                            usage_accum.append(ext_metrics)
-                        if session_mode == "full" and not session_is_confidential and not p_is_confidential:
-                            fresh_full_public_extract = True
+                            else:
+                                raise FileNotFoundError(f"PDF binary unavailable for '{fname}'. Re-upload the PDF.")
+                            async with lock:
+                                usage_accum.append(ext_metrics)
+                            if session_mode == "full" and not session_is_confidential and not p_is_confidential:
+                                fresh_full_public_extract = True
 
                     write_db = SessionLocal()
                     try:
@@ -762,49 +769,55 @@ async def _run_pipeline_task(session_id: str, run_stress_test: bool) -> Dict[str
         finally:
             prog_db.close()
 
-        synthesis_dict, syn_metrics = await provider.synthesize(valid_matrices, session_topic)
-        usage_accum.append(syn_metrics)
+        with confidential_ai_context(session_is_confidential):
+            synthesis_dict, syn_metrics = await provider.synthesize(valid_matrices, session_topic)
+            usage_accum.append(syn_metrics)
 
-        prog_db = SessionLocal()
-        try:
-            _update_progress(
-                prog_db,
-                session_id,
-                "hypothesis",
-                int((total + 1) / (total + 2) * 100),
-                "Formulating Tentative Hypothesis and measurable Research Objectives...",
-            )
-        finally:
-            prog_db.close()
-
-        hypothesis_dict, hyp_metrics = await provider.hypothesize(
-            valid_matrices, synthesis_dict, session_topic
-        )
-        usage_accum.append(hyp_metrics)
-
-        stress_dict = None
-        if session_mode == "full" and run_stress_test:
             prog_db = SessionLocal()
             try:
                 _update_progress(
                     prog_db,
                     session_id,
-                    "stress_test",
-                    95,
-                    "Running 'Devil's Advocate' peer-review stress test...",
+                    "hypothesis",
+                    int((total + 1) / (total + 2) * 100),
+                    "Formulating Tentative Hypothesis and measurable Research Objectives...",
                 )
             finally:
                 prog_db.close()
-            stress_dict, stress_metrics = await provider.stress_test(
-                valid_matrices, synthesis_dict, hypothesis_dict, session_topic
+
+            hypothesis_dict, hyp_metrics = await provider.hypothesize(
+                valid_matrices, synthesis_dict, session_topic
             )
-            usage_accum.append(stress_metrics)
+            usage_accum.append(hyp_metrics)
+
+            stress_dict = None
+            if session_mode == "full" and run_stress_test:
+                prog_db = SessionLocal()
+                try:
+                    _update_progress(
+                        prog_db,
+                        session_id,
+                        "stress_test",
+                        95,
+                        "Running 'Devil's Advocate' peer-review stress test...",
+                    )
+                finally:
+                    prog_db.close()
+                stress_dict, stress_metrics = await provider.stress_test(
+                    valid_matrices, synthesis_dict, hypothesis_dict, session_topic
+                )
+                usage_accum.append(stress_metrics)
 
         final_db = SessionLocal()
         try:
             session_obj = final_db.query(SessionModel).filter(SessionModel.id == session_id).first()
             if not session_obj:
                 raise ValueError("Session not found on completion.")
+            ext_models_used = [
+                m_u.model_name
+                for m_u in usage_accum
+                if m_u.stage in {"matrix", "matrix_scanned", "extract_matrix"} and m_u.model_name
+            ]
             for m_usage in usage_accum:
                 _record_usage(final_db, session_obj, m_usage)
 
@@ -815,8 +828,8 @@ async def _run_pipeline_task(session_id: str, run_stress_test: bool) -> Dict[str
             session_obj.stress_test_json = json.dumps(stress_dict, ensure_ascii=False) if stress_dict else None
             session_obj.synthesis_stale = False
             session_obj.prompt_version = config.PROMPT_VERSION
-            session_obj.extraction_model = config.EXTRACTION_MODEL
-            session_obj.synthesis_model = config.SYNTHESIS_MODEL
+            session_obj.extraction_model = str(ext_models_used[0] if ext_models_used else config.EXTRACTION_MODEL)[:128]
+            session_obj.synthesis_model = str(syn_metrics.model_name or config.SYNTHESIS_MODEL)[:128]
 
             if failed_count > 0:
                 session_obj.status = "partial"

@@ -22,6 +22,7 @@ from backend.routers.session import _persist_ingested_paper, get_owned_session_o
 from backend.security import get_client_ip, get_current_user, rate_limiter, record_audit_log
 from backend.services.billing_service import get_active_subscription
 from backend.services.citation_service import generate_cite_key
+from backend.services.gemini_service import build_usage_log_entry
 from backend.services.paper_search_service import compute_citation_snowballing, federated_paper_search
 from backend.services.pdf_service import process_and_trim_pdf_bytes
 from backend.services.prisma_service import normalize_prisma_stats
@@ -216,15 +217,11 @@ async def search_papers(
     exp_metrics = result.pop("expansion_metrics", None)
     if exp_metrics:
         db.add(
-            AIUsageLogModel(
+            build_usage_log_entry(
                 user_id=current_user.id,
                 session_id=session_obj.id if session_obj else None,
-                stage=exp_metrics.get("stage", "search_expand"),
-                model_name=exp_metrics.get("model_name", config.EXTRACTION_MODEL),
-                input_tokens=int(exp_metrics.get("input_tokens") or 0),
-                output_tokens=int(exp_metrics.get("output_tokens") or 0),
-                estimated_cost_usd=float(exp_metrics.get("estimated_cost_usd") or 0.0),
-                latency_ms=int(exp_metrics.get("latency_ms") or 0),
+                metrics=exp_metrics,
+                stage_override="search_expand",
                 status="ok",
             )
         )

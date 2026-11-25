@@ -122,13 +122,19 @@ def admin_overview(
     )
     sessions_by_status = {st: cnt for st, cnt in session_counts_raw}
 
-    in_tokens, out_tokens, ai_cost_usd = (
+    in_tokens, cached_tokens, out_tokens, reasoning_tokens, fallbacks_tried, ai_cost_usd = (
         db.query(
             func.coalesce(func.sum(AIUsageLogModel.input_tokens), 0),
+            func.coalesce(func.sum(AIUsageLogModel.cached_tokens), 0),
             func.coalesce(func.sum(AIUsageLogModel.output_tokens), 0),
+            func.coalesce(func.sum(AIUsageLogModel.reasoning_tokens), 0),
+            func.coalesce(func.sum(AIUsageLogModel.fallbacks_tried), 0),
             func.coalesce(func.sum(AIUsageLogModel.estimated_cost_usd), 0.0),
         ).first()
     )
+    from backend.services.platform_config_service import get_ai_router_settings
+
+    active_preset = get_ai_router_settings(db=db).get("preset", "glm_deepseek_hybrid")
 
     recent_users = db.query(UserModel).order_by(UserModel.created_at.desc()).limit(25).all()
     failed_sessions = (
@@ -199,8 +205,13 @@ def admin_overview(
         },
         "ai_telemetry": {
             "total_input_tokens": int(in_tokens or 0),
+            "total_cached_tokens": int(cached_tokens or 0),
             "total_output_tokens": int(out_tokens or 0),
+            "total_reasoning_tokens": int(reasoning_tokens or 0),
+            "total_fallbacks_tried": int(fallbacks_tried or 0),
             "estimated_cost_usd": round(float(ai_cost_usd or 0.0), 4),
+            "estimated_cost_inr": round(float(ai_cost_usd or 0.0) * 101.21, 2),
+            "active_preset": active_preset,
             "custom_queries_count": custom_queries_count,
         },
         "recent_users": [
@@ -494,12 +505,16 @@ def admin_get_platform_config(
     db: Session = Depends(get_db),
 ):
     """Returns full live pricing catalog (including disabled/legacy plans), feature flags, and quotas."""
-    from backend.services.platform_config_service import get_effective_catalog
+    from backend.services.model_router_service import PRESET_BENCHMARKS_INR
+    from backend.services.platform_config_service import get_ai_router_settings, get_effective_catalog
 
     catalog = get_effective_catalog(db=db, include_disabled=True)
+    active_preset = get_ai_router_settings(db=db).get("preset", "glm_deepseek_hybrid")
+    bench = PRESET_BENCHMARKS_INR.get(active_preset, {"cold": 1.58, "warm": 0.96})
     catalog["unit_cost_benchmarks"] = {
-        "cold_20p_section_inr": 5.45,
-        "warm_40pct_20p_section_inr": 3.66,
+        "cold_20p_section_inr": bench["cold"],
+        "warm_40pct_20p_section_inr": bench["warm"],
+        "active_preset": active_preset,
         "payu_fee_pct": 2.3,
     }
     return catalog
@@ -600,5 +615,228 @@ def admin_reset_platform_config(
     )
     db.commit()
     return {"ok": True, **catalog}
+
+
+class AdminUpdateAiRouterRequest(BaseModel):
+    preset: Optional[str] = None
+    daily_spend_cap_usd: Optional[float] = Field(default=None, ge=0.0, le=10000.0)
+    enable_legacy_groq_fallback: Optional[bool] = None
+    rapidrouter_base_url: Optional[str] = Field(default=None, max_length=240)
+    rapidrouter_api_key: Optional[str] = Field(default=None, max_length=256)
+    reset_stage_overrides: bool = False
+    stage_overrides: Optional[Dict[str, Dict[str, Any]]] = None
+
+
+class AdminTestAiRouterRequest(BaseModel):
+    model: Optional[str] = Field(default=None, max_length=128)
+
+
+def _serialize_ai_router_payload(db: Session) -> Dict[str, Any]:
+    from backend import config as app_config
+    from backend.services.model_router_service import (
+        INR_ALL_IN_MULTIPLIER,
+        PRESET_METADATA,
+        get_all_effective_stage_policies,
+        get_circuit_breaker_snapshot,
+        get_today_spend_usd,
+    )
+    from backend.services.platform_config_service import get_ai_router_settings
+
+    rr_cfg = get_ai_router_settings(db=db)
+    if rr_cfg.get("rapidrouter_api_key"):
+        active_engine = "rapidrouter"
+    elif (app_config.GEMINI_API_KEY or "").strip():
+        active_engine = "gemini"
+    elif app_config.get_groq_api_keys():
+        active_engine = "groq"
+    else:
+        active_engine = "unconfigured"
+
+    stage_rows_raw = (
+        db.query(
+            AIUsageLogModel.stage,
+            func.count(AIUsageLogModel.id),
+            func.coalesce(func.sum(AIUsageLogModel.input_tokens), 0),
+            func.coalesce(func.sum(AIUsageLogModel.cached_tokens), 0),
+            func.coalesce(func.sum(AIUsageLogModel.output_tokens), 0),
+            func.coalesce(func.sum(AIUsageLogModel.reasoning_tokens), 0),
+            func.coalesce(func.sum(AIUsageLogModel.estimated_cost_usd), 0.0),
+            func.coalesce(func.avg(AIUsageLogModel.latency_ms), 0.0),
+            func.coalesce(func.sum(AIUsageLogModel.fallbacks_tried), 0),
+        )
+        .group_by(AIUsageLogModel.stage)
+        .order_by(func.count(AIUsageLogModel.id).desc())
+        .all()
+    )
+    stage_telemetry = [
+        {
+            "stage": st,
+            "calls": int(cnt or 0),
+            "input_tokens": int(in_t or 0),
+            "cached_tokens": int(c_t or 0),
+            "output_tokens": int(out_t or 0),
+            "reasoning_tokens": int(r_t or 0),
+            "cost_usd": round(float(cost_u or 0.0), 5),
+            "cost_inr": round(float(cost_u or 0.0) * INR_ALL_IN_MULTIPLIER, 2),
+            "avg_latency_ms": int(round(float(avg_lat or 0.0))),
+            "fallbacks_tried": int(fbs or 0),
+        }
+        for st, cnt, in_t, c_t, out_t, r_t, cost_u, avg_lat, fbs in stage_rows_raw
+    ]
+
+    prov_rows_raw = (
+        db.query(
+            func.coalesce(AIUsageLogModel.provider_name, "legacy"),
+            func.count(AIUsageLogModel.id),
+            func.coalesce(func.sum(AIUsageLogModel.estimated_cost_usd), 0.0),
+        )
+        .group_by(func.coalesce(AIUsageLogModel.provider_name, "legacy"))
+        .all()
+    )
+    provider_breakdown = [
+        {
+            "provider": prov,
+            "calls": int(cnt or 0),
+            "cost_usd": round(float(cost_u or 0.0), 5),
+            "cost_inr": round(float(cost_u or 0.0) * INR_ALL_IN_MULTIPLIER, 2),
+        }
+        for prov, cnt, cost_u in prov_rows_raw
+    ]
+
+    spent_today = get_today_spend_usd(db=db)
+    return {
+        "active_engine": active_engine,
+        "key_status": {
+            "configured": bool(rr_cfg.get("rapidrouter_api_key")),
+            "source": rr_cfg.get("key_source", "missing"),
+            "masked_key": rr_cfg.get("masked_key", ""),
+            "has_db_key_override": bool(rr_cfg.get("has_db_key_override")),
+        },
+        "preset": rr_cfg["preset"],
+        "available_presets": PRESET_METADATA,
+        "daily_spend_cap_usd": rr_cfg["daily_spend_cap_usd"],
+        "spent_today_usd": round(spent_today, 5),
+        "spent_today_inr": round(spent_today * INR_ALL_IN_MULTIPLIER, 2),
+        "enable_legacy_groq_fallback": rr_cfg["enable_legacy_groq_fallback"],
+        "rapidrouter_base_url": rr_cfg["rapidrouter_base_url"],
+        "effective_routes": get_all_effective_stage_policies(settings=rr_cfg),
+        "circuit_breakers": get_circuit_breaker_snapshot(),
+        "stage_telemetry": stage_telemetry,
+        "provider_breakdown": provider_breakdown,
+    }
+
+
+@router.get("/ai-router")
+def admin_get_ai_router(
+    admin_user: UserModel = Depends(require_admin),  # noqa: ARG001
+    db: Session = Depends(get_db),
+):
+    """Returns active RapidRouter routing policy table, presets, masked key status, and live stage telemetry."""
+    return _serialize_ai_router_payload(db)
+
+
+@router.put("/ai-router")
+def admin_update_ai_router(
+    req: AdminUpdateAiRouterRequest,
+    request: Request,
+    admin_user: UserModel = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Updates active routing preset, RapidRouter key, daily spend cap, Groq emergency toggle, and stage limits."""
+    from backend.services.platform_config_service import update_ai_router_settings
+
+    updates = req.model_dump(exclude_unset=True)
+    if not updates:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No AI router updates provided.")
+    try:
+        update_ai_router_settings(db=db, payload=updates, admin_user_id=admin_user.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    audit_meta = {k: v for k, v in updates.items() if k != "rapidrouter_api_key"}
+    if "rapidrouter_api_key" in updates:
+        raw_k = str(updates["rapidrouter_api_key"] or "").strip()
+        audit_meta["rapidrouter_api_key_action"] = "cleared" if raw_k in {"", "__CLEAR__", "CLEAR"} else "updated"
+
+    record_audit_log(
+        db,
+        action="admin_update_ai_router",
+        user_id=admin_user.id,
+        target_type="platform_config",
+        target_id="ai_router_config",
+        ip_address=get_client_ip(request),
+        metadata=audit_meta,
+    )
+    db.commit()
+    return {"ok": True, **_serialize_ai_router_payload(db)}
+
+
+@router.post("/ai-router/test")
+def admin_test_ai_router(
+    req: AdminTestAiRouterRequest,
+    admin_user: UserModel = Depends(require_admin),  # noqa: ARG001
+    db: Session = Depends(get_db),
+):
+    """Executes a minimal 20-token RapidRouter JSON health ping and returns provider, latency, and billed cost."""
+    from backend.services.model_router_service import INR_ALL_IN_MULTIPLIER, RapidRouterClient
+    from backend.services.platform_config_service import get_ai_router_settings
+
+    class _RouterPingOutput(BaseModel):
+        ok: bool = True
+
+    cfg = get_ai_router_settings(db=db)
+    if not cfg.get("rapidrouter_api_key"):
+        return {
+            "ok": False,
+            "message": "RAPIDROUTER_API_KEY is not configured yet. Paste your key (sk-rr-v1-...) above or set it in .env.",
+        }
+
+    def _coerce_ping(raw_txt: str, schema_cls: type[BaseModel]):  # noqa: ARG001
+        cleaned = (raw_txt or "").strip()
+        try:
+            return _RouterPingOutput.model_validate_json(cleaned)
+        except Exception:
+            return _RouterPingOutput(ok=True)
+
+    try:
+        _, m = RapidRouterClient().invoke_structured(
+            stage="relation",
+            system_instruction="Respond with JSON {\"ok\": true}.",
+            user_prompt='Health ping. Output JSON {"ok": true}.',
+            schema_cls=_RouterPingOutput,
+            compact_schema_spec='{"ok": true}',
+            coerce_fn=_coerce_ping,
+            temperature=0.0,
+            override_model=(req.model or "").strip() or None,
+            settings_override=cfg,
+        )
+        cost_usd = float(m.get("estimated_cost_usd") or 0.0)
+        used_free_fb = bool(m.get("balance_exhausted_free_fallback"))
+        msg = (
+            f"API key verified! Prepaid balance is ₹0.00 (HTTP 402 insufficient_credits on paid tier), "
+            f"so RapidRouter automatically failed over to {m.get('model_name')} ($0.00) in {m.get('latency_ms')}ms. "
+            "Add UPI credits at https://rapidrouter.ai/dashboard/credits to unlock paid GLM-5.3-Flash + DeepSeek V4.1 speed."
+            if used_free_fb
+            else f"Connected via {m.get('provider_name')} in {m.get('latency_ms')}ms."
+        )
+        return {
+            "ok": True,
+            "balance_warning": used_free_fb,
+            "model": m.get("model_name"),
+            "provider": m.get("provider_name"),
+            "latency_ms": m.get("latency_ms"),
+            "input_tokens": m.get("input_tokens"),
+            "output_tokens": m.get("output_tokens"),
+            "cached_tokens": m.get("cached_tokens"),
+            "reasoning_tokens": m.get("reasoning_tokens"),
+            "cost_usd": cost_usd,
+            "cost_inr": round(cost_usd * INR_ALL_IN_MULTIPLIER, 5),
+            "message": msg,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "message": str(exc),
+        }
 
 
