@@ -170,6 +170,7 @@ export default function MatrixTable({
               onClick={(e) => {
                 e.stopPropagation();
                 setLocalVisualTarget({
+                  sessionId: paperObj.session_id || sessionId,
                   paperId: paperObj.id,
                   paperTitle: matrix.paper_title || paperObj.filename,
                   doi: matrix.doi || null,
@@ -192,6 +193,7 @@ export default function MatrixTable({
             onClick={(e) => {
               e.stopPropagation();
               setLocalVisualTarget({
+                sessionId: paperObj.session_id || sessionId,
                 paperId: paperObj.id,
                 paperTitle: matrix.paper_title || paperObj.filename,
                 doi: matrix.doi || null,
@@ -258,11 +260,16 @@ export default function MatrixTable({
     if (col.key === "paper_title") {
       return (
         <div>
-          <div style={{ display: "flex", alignItems: "center", gap: "6px", marginBottom: "4px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "6px", marginBottom: "4px", flexWrap: "wrap" }}>
             <span className="source-idx-badge">P{matrixIdx + 1}</span>
             {matrix.publication_year && (
               <span style={{ fontSize: "0.7rem", color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
                 {matrix.publication_year}
+              </span>
+            )}
+            {matrix._section_label && (
+              <span className="pill-badge" style={{ padding: "1px 7px", fontSize: "0.66rem" }} title={`Section: ${matrix._section_label}`}>
+                {matrix._section_label}
               </span>
             )}
           </div>
@@ -551,7 +558,7 @@ export default function MatrixTable({
       {/* PDF Visual Lightbox Modal for Columns 7 & 12 Figures, Plots & Tables */}
       {localVisualTarget && (
         <PdfVisualModal
-          sessionId={sessionId}
+          sessionId={localVisualTarget.sessionId || sessionId}
           paperId={localVisualTarget.paperId}
           paperTitle={localVisualTarget.paperTitle}
           doi={localVisualTarget.doi}

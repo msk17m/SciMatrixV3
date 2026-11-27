@@ -435,6 +435,7 @@ export default function ReferenceLibraryDrawer({
                       disabled={deletingId === p.id}
                       onClick={() => handleDeletePaper(p.id)}
                       title="Delete from Reference Library"
+                      aria-label={`Delete ${p.title || "paper"} from Reference Library`}
                     >
                       ✕
                     </button>

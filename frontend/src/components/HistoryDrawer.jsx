@@ -82,6 +82,7 @@ export default function HistoryDrawer({ activeSessionId, onSelectSession, onSess
                       type="button"
                       className="btn-remove"
                       title="Delete session & stored PDFs"
+                      aria-label={`Delete session ${s.topic || "draft"} and stored PDFs`}
                       onClick={(e) => handleDelete(e, s.session_id)}
                     >
                       ✕

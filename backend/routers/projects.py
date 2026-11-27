@@ -69,6 +69,36 @@ ACTIVE_PROJECT_OA_INGEST_TASKS: Dict[str, asyncio.Task] = {}
 PROJECT_OA_INGEST_STATUS: Dict[str, Dict[str, Any]] = {}
 
 
+def recover_interrupted_project_batches() -> int:
+    """Marks any stranded project batch runs as interrupted after server restart."""
+    db = SessionLocal()
+    recovered = 0
+    try:
+        rows = (
+            db.query(ResearchProjectModel)
+            .filter(ResearchProjectModel.batch_job_json.isnot(None))
+            .all()
+        )
+        for proj in rows:
+            st = _safe_json_loads(proj.batch_job_json, None)
+            if isinstance(st, dict) and st.get("status") in {"running", "processing"}:
+                st["status"] = "interrupted"
+                st["active_bucket_id"] = None
+                st["message"] = "Interrupted by server restart — click Run Batch to resume remaining sections."
+                for it in st.get("items") or []:
+                    if isinstance(it, dict) and it.get("status") in {"running", "processing", "queued"}:
+                        it["status"] = "interrupted"
+                        it["error"] = it.get("error") or "Interrupted by server restart."
+                proj.batch_job_json = json.dumps(st, ensure_ascii=False)
+                recovered += 1
+        if recovered:
+            db.commit()
+            logger.warning("Recovered %d stranded project batch jobs on startup", recovered)
+        return recovered
+    finally:
+        db.close()
+
+
 def get_owned_project_or_404(db: Session, project_id: str, user_id: str) -> ResearchProjectModel:
     """Fetches a research project strictly scoped to the authenticated owner."""
     proj = (
@@ -157,6 +187,36 @@ def _serialize_compact_library_paper(lp: LibraryPaperModel) -> Dict[str, Any]:
     }
 
 
+def _order_project_sessions(
+    subtopics: List[Any],
+    sess_rows: List[SessionModel],
+) -> List[tuple[str, SessionModel]]:
+    """Orders a project's sessions canonically: blueprint subtopics order first, then remaining sessions chronologically."""
+    sess_by_id = {s.id: s for s in sess_rows}
+    ordered: List[tuple[str, SessionModel]] = []
+    seen_sids: Set[str] = set()
+    for b in (subtopics or []):
+        if not isinstance(b, dict):
+            continue
+        b_title = str(b.get("subtopic_title") or b.get("title") or "").strip()
+        b_sid = b.get("session_id")
+        matched = sess_by_id.get(b_sid) if b_sid else None
+        if not matched and b_title:
+            matched = next(
+                (s for s in sess_rows if s.id not in seen_sids and (s.subtopic_label == b_title or s.topic == b_title)),
+                None,
+            )
+        if matched and matched.id not in seen_sids:
+            seen_sids.add(matched.id)
+            ordered.append((b_title or matched.subtopic_label or matched.topic, matched))
+
+    for s in sess_rows:
+        if s.id not in seen_sids:
+            seen_sids.add(s.id)
+            ordered.append((s.subtopic_label or s.topic or f"Section ({s.id[:6]})", s))
+    return ordered
+
+
 def _serialize_project(
     db: Session,
     proj: ResearchProjectModel,
@@ -209,11 +269,14 @@ def _serialize_project(
         sess_rows = (
             db.query(SessionModel)
             .filter(SessionModel.project_id == proj.id, SessionModel.user_id == proj.user_id)
-            .order_by(SessionModel.created_at.desc())
+            .order_by(SessionModel.created_at.asc())
             .all()
         )
+        ordered_sessions = _order_project_sessions(subtopics, sess_rows)
         out["sessions"] = [
             {
+                "section_order": idx,
+                "section_title": sec_label,
                 "session_id": s.id,
                 "topic": s.topic,
                 "subtopic_label": s.subtopic_label,
@@ -223,7 +286,7 @@ def _serialize_project(
                 "extracted_count": sum(1 for p in s.papers if p.extraction_status == "done"),
                 "created_at": s.created_at.isoformat() if s.created_at else None,
             }
-            for s in sess_rows
+            for idx, (sec_label, s) in enumerate(ordered_sessions, start=1)
         ]
         lib_rows = (
             db.query(LibraryPaperModel)
@@ -317,6 +380,91 @@ def get_project(
     return _serialize_project(db, proj, include_details=True)
 
 
+@router.get("/{project_id}/overview")
+def get_project_overview(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Aggregates complete section-wise Study Matrices, PDF visuals, Synthesis, and Hypotheses
+    across all sessions linked to a Research Project so users can switch section matrices in 1 click.
+    """
+    from backend.routers.analysis import serialize_session_results
+
+    proj = get_owned_project_or_404(db, project_id, current_user.id)
+    proj_data = _serialize_project(db, proj, include_details=True)
+    subtopics = proj_data.get("subtopics") or []
+
+    sess_rows = (
+        db.query(SessionModel)
+        .filter(SessionModel.project_id == proj.id, SessionModel.user_id == current_user.id)
+        .order_by(SessionModel.created_at.asc())
+        .all()
+    )
+    ordered_sessions = _order_project_sessions(subtopics, sess_rows)
+
+    sections_out: List[Dict[str, Any]] = []
+    combined_matrices: List[Dict[str, Any]] = []
+    combined_papers: List[Dict[str, Any]] = []
+    completed_sections = 0
+
+    for idx, (sec_label, sess) in enumerate(ordered_sessions, start=1):
+        sess_payload = serialize_session_results(sess)
+        mats = sess_payload.get("matrices") or []
+        p_rows = sess_payload.get("papers") or []
+        extracted_cnt = len(mats)
+        if extracted_cnt > 0:
+            completed_sections += 1
+
+        annotated_papers: List[Dict[str, Any]] = []
+        for p_item in p_rows:
+            p_copy = dict(p_item)
+            p_copy["session_id"] = sess.id
+            p_copy["_section_label"] = sec_label
+            annotated_papers.append(p_copy)
+            if p_item.get("matrix"):
+                combined_papers.append(p_copy)
+
+        for m_item in mats:
+            m_copy = dict(m_item)
+            m_copy["_session_id"] = sess.id
+            m_copy["_section_label"] = sec_label
+            combined_matrices.append(m_copy)
+
+        sess_payload_copy = dict(sess_payload)
+        sess_payload_copy["papers"] = annotated_papers
+        sections_out.append({
+            "section_order": idx,
+            "section_title": sec_label,
+            "session_id": sess.id,
+            "status": sess.status,
+            "mode": sess.mode,
+            "paper_count": len(p_rows),
+            "extracted_count": extracted_cnt,
+            "session_data": sess_payload_copy,
+        })
+
+    lib_rows = proj_data.get("library_papers") or []
+    return {
+        "project": proj_data,
+        "summary": {
+            "total_sections": len(sections_out),
+            "completed_sections": completed_sections,
+            "total_matrix_papers": len(combined_matrices),
+            "total_library_papers": len(lib_rows),
+            "tier1_count": sum(1 for lp in lib_rows if lp.get("tier") == "tier1_matrix"),
+            "tier2_count": sum(1 for lp in lib_rows if lp.get("tier") == "tier2_fulltext"),
+            "tier3_count": sum(1 for lp in lib_rows if lp.get("tier") == "tier3_metadata"),
+            "has_meta_synthesis": bool(proj_data.get("meta_synthesis")),
+        },
+        "sections": sections_out,
+        "combined_matrices": combined_matrices,
+        "combined_papers": combined_papers,
+        "meta_synthesis": proj_data.get("meta_synthesis"),
+    }
+
+
 @router.patch("/{project_id}")
 def update_project(
     project_id: str,
@@ -331,6 +479,12 @@ def update_project(
     if req.overarching_topic is not None:
         proj.overarching_topic = req.overarching_topic.strip()
     if req.subtopics is not None:
+        max_sections = max(1, get_quota_limit("max_sections_per_project", db) or 12)
+        if len(req.subtopics) > max_sections:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"A project can contain at most {max_sections} sections.",
+            )
         proj.subtopics_json = json.dumps(req.subtopics, ensure_ascii=False)
     if req.prisma_stats is not None:
         proj.prisma_stats_json = json.dumps(normalize_prisma_stats(req.prisma_stats), ensure_ascii=False)
@@ -382,18 +536,20 @@ async def generate_project_blueprint(
             detail="AI engine is not configured on this server.",
         )
 
+    max_sections = max(1, get_quota_limit("max_sections_per_project", db) or 12)
+    effective_buckets = min(int(req.target_buckets or 4), max_sections)
     topic = (req.overarching_topic or proj.overarching_topic).strip()
     try:
         raw_bp, metrics = await provider.generate_subtopic_blueprint(
             overarching_topic=topic,
-            target_buckets=req.target_buckets,
+            target_buckets=effective_buckets,
         )
     except AIConfigurationError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except AIProviderError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
-    raw_subtopics = list(raw_bp.get("subtopics") or [])[: req.target_buckets]
+    raw_subtopics = list(raw_bp.get("subtopics") or [])[:effective_buckets]
     normalized_buckets: List[Dict[str, Any]] = []
     for idx, item in enumerate(raw_subtopics, start=1):
         normalized_buckets.append({
@@ -476,7 +632,8 @@ def auto_cluster_project_library(
             "tags": _safe_json_loads(lp.tags_json, []),
         })
 
-    buckets = cluster_papers_into_subtopics(paper_dicts, max_bucket_size=req.max_bucket_size)
+    max_sections = max(1, get_quota_limit("max_sections_per_project", db) or 12)
+    buckets = cluster_papers_into_subtopics(paper_dicts, max_bucket_size=req.max_bucket_size)[:max_sections]
     stored_subtopics = [
         {
             "bucket_id": b["bucket_id"],
@@ -613,13 +770,13 @@ class AIAllocateSectionsRequest(BaseModel):
 
 
 class MaterializeSectionRequest(BaseModel):
-    allow_abstract_fallback: bool = Field(default=False)
+    allow_abstract_fallback: Optional[bool] = Field(default=None)
     is_confidential: bool = Field(default=False)
 
 
 class RunBatchMatricesRequest(BaseModel):
     bucket_ids: Optional[List[str]] = Field(default=None)
-    allow_abstract_fallback: bool = Field(default=False)
+    allow_abstract_fallback: Optional[bool] = Field(default=None)
     run_stress_test: bool = Field(default=True)
     is_confidential: bool = Field(default=False)
 
@@ -1285,6 +1442,11 @@ async def _incorporate_project_oa_task(
                 sdb.close()
         status_obj["status"] = "completed"
         status_obj["current_title"] = ""
+    except Exception as exc:
+        logger.exception("Project OA PDF incorporation failed for %s: %s", project_id, exc)
+        status_obj["status"] = "error"
+        status_obj["error_message"] = str(exc)[:240]
+        status_obj["current_title"] = ""
     finally:
         ACTIVE_PROJECT_OA_INGEST_TASKS.pop(project_id, None)
 
@@ -1457,6 +1619,8 @@ async def ai_allocate_project_sections(
         )
 
     max_cap = min(int(req.max_papers_per_section or 20), get_quota_limit("max_papers_full", db))
+    max_sections = max(1, get_quota_limit("max_sections_per_project", db) or 12)
+    eff_target_sections = min(int(req.target_sections), max_sections) if req.target_sections else None
     catalog: List[Dict[str, Any]] = []
     for lp in lib_rows:
         tags = _safe_json_loads(lp.tags_json, [])
@@ -1479,8 +1643,8 @@ async def ai_allocate_project_sections(
         alloc_out, metrics = await provider.allocate_papers_into_sections(
             overarching_topic=topic,
             papers_catalog=catalog,
-            target_sections=req.target_sections,
-            user_section_hints=req.user_section_hints,
+            target_sections=eff_target_sections,
+            user_section_hints=(req.user_section_hints[:max_sections] if req.user_section_hints else None),
             max_papers_per_section=max_cap,
         )
     except AIConfigurationError as exc:
@@ -1500,7 +1664,7 @@ async def ai_allocate_project_sections(
     }
 
     stored_sections: List[Dict[str, Any]] = []
-    for idx, sec in enumerate(alloc_out.get("sections") or [], start=1):
+    for idx, sec in enumerate((alloc_out.get("sections") or [])[:max_sections], start=1):
         core_lps = [lib_rows[pi] for pi in sec.get("core_paper_indices") or [] if 0 <= pi < len(lib_rows)]
         supp_lps = [lib_rows[pi] for pi in sec.get("supporting_paper_indices") or [] if 0 <= pi < len(lib_rows)]
         core_ids = [lp.id for lp in core_lps]
@@ -1863,13 +2027,18 @@ async def materialize_project_section_session(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No sections found in this project.")
     b_idx = _find_bucket_idx(subtopics, bucket_id)
 
+    eff_fallback = (
+        req.allow_abstract_fallback
+        if req.allow_abstract_fallback is not None
+        else is_feature_enabled("abstract_fallback_default", db)
+    )
     mat_res = await _materialize_bucket_session(
         db=db,
         proj=proj,
         user=current_user,
         bucket_idx=b_idx,
         subtopics=subtopics,
-        allow_abstract_fallback=req.allow_abstract_fallback,
+        allow_abstract_fallback=bool(eff_fallback),
         is_confidential=req.is_confidential,
     )
     db.commit()
@@ -2136,6 +2305,11 @@ async def run_project_batch_matrices(
     if not selected_idxs:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No matching sections selected.")
 
+    eff_fallback = (
+        req.allow_abstract_fallback
+        if req.allow_abstract_fallback is not None
+        else is_feature_enabled("abstract_fallback_default", db)
+    )
     # Materialize sections first to determine exact paper readiness & credits needed
     queue_items: List[Dict[str, Any]] = []
     credits_needed = 0
@@ -2148,7 +2322,7 @@ async def run_project_batch_matrices(
             user=current_user,
             bucket_idx=b_idx,
             subtopics=subtopics,
-            allow_abstract_fallback=req.allow_abstract_fallback,
+            allow_abstract_fallback=bool(eff_fallback),
             is_confidential=req.is_confidential,
         )
         sess: SessionModel = mat["session"]

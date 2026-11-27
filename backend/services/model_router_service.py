@@ -325,13 +325,19 @@ def _build_preset_table(preset_id: str) -> Dict[str, StageRoutePolicy]:
         StageRoutePolicy("cite_recommend", "tier1_extraction", t1_primary, list(t1_fallbacks), 5500, 650, 1300, t1_price[0], t1_price[1], "low", 0.0),
         StageRoutePolicy("section_allocate_batch", "tier1_extraction", t1_primary, list(t1_fallbacks), 14000, 1200, 2200, t1_price[0], t1_price[1], "low", 0.0),
         # Tier 2
-        StageRoutePolicy("synthesis", "tier2_synthesis", t2_primary, list(t2_fallbacks), 12000, 2200, 3600, t2_price[0], t2_price[1], None, 0.0),
-        StageRoutePolicy("hypothesis", "tier2_synthesis", t2_primary, list(t2_fallbacks), 9500, 1050, 2200, t2_price[0], t2_price[1], None, 0.1),
-        StageRoutePolicy("stress_test", "tier2_synthesis", t2_primary, list(t2_fallbacks), 9500, 1300, 2500, t2_price[0], t2_price[1], None, 0.1),
-        StageRoutePolicy("audit_citations", "tier2_synthesis", t2_primary, list(t2_fallbacks), 13500, 1850, 3000, t2_price[0], t2_price[1], None, 0.0),
-        StageRoutePolicy("section_allocate", "tier2_synthesis", t2_primary, list(t2_fallbacks), 16000, 1800, 3200, t2_price[0], t2_price[1], None, 0.0),
-        StageRoutePolicy("section_allocate_arch", "tier2_synthesis", t2_primary, list(t2_fallbacks), 8000, 900, 1800, t2_price[0], t2_price[1], None, 0.0),
-        StageRoutePolicy("draft_section", "tier2_synthesis", t2_draft_primary, list(t2_draft_fallbacks), 13500, 1700, 2800, t2_price[0], t2_price[1], None, 0.1),
+        StageRoutePolicy("synthesis", "tier2_synthesis", t2_primary, list(t2_fallbacks), 42000, 3200, 4800, t2_price[0], t2_price[1], None, 0.0),
+        StageRoutePolicy("hypothesis", "tier2_synthesis", t2_primary, list(t2_fallbacks), 28000, 1400, 2800, t2_price[0], t2_price[1], None, 0.1),
+        StageRoutePolicy("stress_test", "tier2_synthesis", t2_primary, list(t2_fallbacks), 18000, 1500, 2600, t2_price[0], t2_price[1], None, 0.1),
+        StageRoutePolicy("audit_citations", "tier2_synthesis", t2_primary, list(t2_fallbacks), 18000, 2200, 3400, t2_price[0], t2_price[1], None, 0.0),
+        StageRoutePolicy("section_allocate", "tier2_synthesis", t2_primary, list(t2_fallbacks), 22000, 2200, 3400, t2_price[0], t2_price[1], None, 0.0),
+        StageRoutePolicy("section_allocate_arch", "tier2_synthesis", t2_primary, list(t2_fallbacks), 12000, 1200, 2000, t2_price[0], t2_price[1], None, 0.0),
+        StageRoutePolicy("draft_section", "tier2_synthesis", t2_draft_primary, list(t2_draft_fallbacks), 24000, 2200, 3400, t2_price[0], t2_price[1], None, 0.1),
+        # Tier 2 Orchestra Multi-Agent Manuscript Stages
+        StageRoutePolicy("orchestra_outline", "tier2_synthesis", t2_primary, list(t2_fallbacks), 48000, 4500, 6500, t2_price[0], t2_price[1], None, 0.05),
+        StageRoutePolicy("orchestra_section", "tier2_synthesis", t2_draft_primary, list(t2_draft_fallbacks), 44000, 3800, 5500, t2_price[0], t2_price[1], None, 0.15),
+        StageRoutePolicy("orchestra_table", "tier1_extraction", t1_primary, list(t1_fallbacks), 32000, 3000, 4200, t1_price[0], t1_price[1], "low", 0.0),
+        StageRoutePolicy("orchestra_patch", "tier2_synthesis", t2_primary, list(t2_fallbacks), 36000, 3200, 4800, t2_price[0], t2_price[1], None, 0.0),
+        StageRoutePolicy("orchestra_abstract", "tier2_synthesis", t2_draft_primary, list(t2_draft_fallbacks), 26000, 2000, 3200, t2_price[0], t2_price[1], None, 0.1),
         # Tier 3 Multimodal
         StageRoutePolicy("student_id_verify", "tier3_vision", t3_primary, list(t3_fallbacks), 600, 260, 700, t3_price[0], t3_price[1], "low", 0.0),
         StageRoutePolicy("matrix_scanned", "tier3_vision", t3_primary, list(t3_fallbacks), 4000, 1600, 2600, t3_price[0], t3_price[1], "low", 0.0),
@@ -659,7 +665,16 @@ class RapidRouterClient:
             f"SCHEMA: {compact_schema_spec}"
         )
 
-        clipped_prompt = user_prompt[:policy.max_input_chars] if user_prompt and len(user_prompt) > policy.max_input_chars else (user_prompt or "")
+        if user_prompt and len(user_prompt) > policy.max_input_chars:
+            logger.warning(
+                "Stage %s prompt (%d chars) exceeded max_input_chars (%d); clipping.",
+                stage,
+                len(user_prompt),
+                policy.max_input_chars,
+            )
+            clipped_prompt = user_prompt[:policy.max_input_chars]
+        else:
+            clipped_prompt = user_prompt or ""
         user_content: Any = multimodal_parts if multimodal_parts else clipped_prompt
         call_nonce = uuid.uuid4().hex[:16]
 

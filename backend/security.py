@@ -239,6 +239,14 @@ class SlidingWindowRateLimiter:
         key = f"{scope}:{identifier}"
         cutoff = now - window_seconds
         with self._lock:
+            if len(self._hits) > 5000:
+                stale_cutoff = now - max(window_seconds, 3600)
+                stale_keys = [
+                    k for k, dq in self._hits.items()
+                    if not dq or dq[-1] <= stale_cutoff
+                ]
+                for k in stale_keys:
+                    self._hits.pop(k, None)
             q = self._hits[key]
             while q and q[0] <= cutoff:
                 q.popleft()

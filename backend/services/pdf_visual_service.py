@@ -281,6 +281,14 @@ def _collect_page_tables(
     return out
 
 
+def _is_synthetic_text_only_pdf(first_page_text: str) -> bool:
+    txt = first_page_text or ""
+    return (
+        "PUBMED CENTRAL OPEN ACCESS FULL TEXT (" in txt
+        or "Imported via SciMatrix Federated Semantic Search" in txt
+    )
+
+
 def extract_pdf_visual_manifest(
     pdf_bytes: bytes,
     page_texts: Optional[Dict[str, str]] = None,  # noqa: ARG001
@@ -301,6 +309,14 @@ def extract_pdf_visual_manifest(
 
     assets: List[Dict[str, Any]] = []
     try:
+        if len(doc) > 0:
+            p1_txt = (page_texts or {}).get("1") or doc[0].get_text("text") or ""
+            try:
+                p1_imgs = doc[0].get_image_info(xrefs=True) or []
+            except Exception:
+                p1_imgs = []
+            if _is_synthetic_text_only_pdf(p1_txt) and not p1_imgs:
+                return []
         for p_idx in range(len(doc)):
             page = doc[p_idx]
             page_num = p_idx + 1
@@ -458,6 +474,9 @@ def extract_pdf_visual_manifest(
                                 matched_boxes.append(tb_box)
                     union = _union_rects(matched_boxes)
                     fallback_rec = False
+                elif not graphic_regions:
+                    # Never fabricate a text screenshot on pages without any raster images or vector drawings
+                    continue
                 else:
                     # Safe upper band directly above the caption
                     cap_mid_x = (cap_box[0] + cap_box[2]) / 2.0

@@ -29,6 +29,11 @@ from backend.models import (
     GroundedSectionDraftOutput,
     HypothesisOutput,
     ManuscriptAuditOutput,
+    OrchestraAbstractConclusionOutput,
+    OrchestraComparativeTableOutput,
+    OrchestraMasterOutlineOutput,
+    OrchestraSectionDraftOutput,
+    OrchestraSurgicalPatchOutput,
     PaperMatrix,
     StudentIdVerificationOutput,
     SubtopicBlueprintOutput,
@@ -362,6 +367,72 @@ class BaseAIProvider:
     ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
         raise NotImplementedError
 
+    async def plan_orchestra_outline(
+        self,
+        proposed_title: str,
+        paper_genre: str,
+        section_groups: List[Dict[str, Any]],
+        cross_synthesis: Dict[str, Any],
+        hypothesis: Dict[str, Any],
+        tier1_catalog: List[Dict[str, Any]],
+        tier2_catalog: List[Dict[str, Any]],
+        tier3_catalog: List[Dict[str, Any]],
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        raise NotImplementedError
+
+    async def draft_orchestra_section(
+        self,
+        proposed_title: str,
+        paper_genre: str,
+        section_plan: Dict[str, Any],
+        assigned_evidence: Dict[str, Any],
+        cross_synthesis: Dict[str, Any],
+        hypothesis: Dict[str, Any],
+        prior_rolling_summaries: List[str],
+        extra_instructions: str = "",
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        raise NotImplementedError
+
+    async def supplement_orchestra_section_coverage(
+        self,
+        proposed_title: str,
+        paper_genre: str,
+        section_plan: Dict[str, Any],
+        existing_section_summary: str,
+        existing_section_tail: str,
+        missing_tier1_evidence: List[Dict[str, Any]],
+        extra_instructions: str = "",
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        raise NotImplementedError
+
+    async def compile_orchestra_table(
+        self,
+        proposed_title: str,
+        table_plan: Dict[str, Any],
+        matrix_records: List[Dict[str, Any]],
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        raise NotImplementedError
+
+    async def surgical_patch_manuscript(
+        self,
+        proposed_title: str,
+        flagged_issues: List[Dict[str, Any]],
+        section_excerpts: List[Dict[str, Any]],
+        evidence_lookup: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        raise NotImplementedError
+
+    async def compile_abstract_and_conclusion(
+        self,
+        proposed_title: str,
+        paper_genre: str,
+        section_summaries: List[Dict[str, Any]],
+        cross_synthesis: Dict[str, Any],
+        hypothesis: Dict[str, Any],
+        core_cite_keys: List[str],
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        raise NotImplementedError
+
 
 def _coerce_and_validate_json(out_text: str, schema_cls: Type[BaseModel]) -> Any:
     """Parses LLM JSON output, normalizes common type variations, and validates against schema_cls."""
@@ -585,6 +656,23 @@ def _compact_schema_spec(schema_cls: Type[BaseModel]) -> str:
         )
     if schema_cls is BatchPaperAssignmentOutput:
         return '{"assignments": [{"paper_index": int, "section_index": int, "relevance_score": float}]}'
+    if schema_cls is OrchestraMasterOutlineOutput:
+        return (
+            '{"proposed_title": str, "paper_genre": str, "narrative_arc": str, '
+            '"sections": [{"section_id": str, "section_title": str, '
+            '"section_role": "intro_macro"|"methodology"|"thematic_matrix"|"contradictions_gaps"|"hypothesis_framework"|"discussion", '
+            '"anti_overlap_directive": str, "target_words": int, '
+            '"tier1_cite_keys": [str], "tier2_cite_keys": [str], "tier3_cite_keys": [str], "visual_callout_hints": [str]}], '
+            '"table_plans": [{"table_id": str, "section_id": str, "caption": str, "columns": [str], "paper_cite_keys": [str]}]}'
+        )
+    if schema_cls is OrchestraSectionDraftOutput:
+        return '{"section_id": str, "section_title": str, "draft_markdown": str, "rolling_summary": str, "used_cite_keys": [str]}'
+    if schema_cls is OrchestraComparativeTableOutput:
+        return '{"table_id": str, "caption": str, "markdown_table": str, "used_cite_keys": [str]}'
+    if schema_cls is OrchestraSurgicalPatchOutput:
+        return '{"integrity_score": int, "reviewer_summary": str, "patches": [{"original_excerpt": str, "patched_excerpt": str, "reason": str}]}'
+    if schema_cls is OrchestraAbstractConclusionOutput:
+        return '{"abstract_markdown": str, "keywords": [str], "conclusion_markdown": str, "used_cite_keys": [str]}'
     return json.dumps(schema_cls.model_json_schema(), ensure_ascii=False)
 
 
@@ -609,8 +697,8 @@ def _compact_pages_for_groq(page_texts: Dict[str, str], max_chars: int = 10000) 
     return "\n\n".join(chunks)[:max_chars]
 
 
-def _compact_matrices_for_synthesis(matrices: List[Dict[str, Any]], max_chars: int = 13800) -> str:
-    """Builds a compact JSON digest across ALL papers so 2–25 papers fit inside model TPM limits without dropping trailing studies."""
+def _compact_matrices_for_synthesis(matrices: List[Dict[str, Any]], max_chars: int = 34000) -> str:
+    """Builds a compact, intact JSON digest across ALL papers (never slicing mid-JSON) so 2-80+ studies stay represented."""
     if not matrices:
         return "[]"
 
@@ -631,18 +719,18 @@ def _compact_matrices_for_synthesis(matrices: List[Dict[str, Any]], max_chars: i
         return text[:limit] + ("..." if len(text) > limit else "")
 
     n = max(len(matrices), 1)
-    # Dynamically size per-field clip limit based on total corpus size so ALL papers stay represented
-    field_limit = max(95, min(260, (max_chars // n) // 5))
+    field_limit = max(90, min(280, (max_chars // n) // 5))
     digest: List[Dict[str, Any]] = []
     for idx, m in enumerate(matrices, start=1):
         if not isinstance(m, dict):
             continue
         rigor = m.get("methodological_rigor_score")
         rigor_level = rigor.get("risk_level") if isinstance(rigor, dict) else rigor
-        digest.append({
+        row = {
             "n": idx,
             "paper_title": m.get("paper_title"),
             "publication_year": m.get("publication_year"),
+            "subtopic": m.get("subtopic_label"),
             "study_type": m.get("study_type"),
             "research_question": _extract_val(m.get("research_question"), field_limit),
             "core_method_or_approach": _extract_val(m.get("core_method_or_approach"), field_limit),
@@ -652,27 +740,199 @@ def _compact_matrices_for_synthesis(matrices: List[Dict[str, Any]], max_chars: i
             "negative_results_or_failures": _extract_val(m.get("negative_results_or_failures"), field_limit),
             "rigor": rigor_level,
             "relation_to_topic": _extract_val(m.get("relation_to_topic"), field_limit),
-        })
+        }
+        digest.append({k: v for k, v in row.items() if v is not None})
 
     serialized = json.dumps(digest, separators=(",", ":"), ensure_ascii=False)
     if len(serialized) <= max_chars:
         return serialized
 
-    # Second pass tightening long text fields while preserving every paper's title & core fields
-    tight_limit = max(55, field_limit // 2)
+    # Progressive compaction preserving ALL studies intact as valid JSON
+    text_fields = (
+        "relation_to_topic",
+        "negative_results_or_failures",
+        "stated_limitations",
+        "dataset_or_domain",
+        "research_question",
+        "core_method_or_approach",
+        "key_results_or_findings",
+    )
+    for step_cap in (max(55, field_limit // 2), 45, 25):
+        for row in digest:
+            for k in text_fields:
+                if row.get(k):
+                    row[k] = str(row[k])[:step_cap]
+        serialized = json.dumps(digest, separators=(",", ":"), ensure_ascii=False)
+        if len(serialized) <= max_chars:
+            return serialized
+
+    # Final ultra-compact retention preserving core method + results for every paper
     for row in digest:
-        for k in (
-            "research_question",
-            "core_method_or_approach",
-            "dataset_or_domain",
-            "key_results_or_findings",
-            "stated_limitations",
-            "negative_results_or_failures",
-            "relation_to_topic",
-        ):
-            if row.get(k):
-                row[k] = str(row[k])[:tight_limit]
-    return json.dumps(digest, separators=(",", ":"), ensure_ascii=False)[:max_chars]
+        for k in ("relation_to_topic", "negative_results_or_failures", "research_question"):
+            row.pop(k, None)
+    return json.dumps(digest, separators=(",", ":"), ensure_ascii=False)
+
+
+def format_outline_catalog_budgeted(
+    section_groups: List[Dict[str, Any]],
+    tier1_catalog: List[Dict[str, Any]],
+    tier2_catalog: List[Dict[str, Any]],
+    tier3_catalog: List[Dict[str, Any]],
+    max_chars: int = 30000,
+) -> str:
+    """
+    Formats ALL Tier-1 verified matrices (grouped by Project Section), plus compact Tier-2 and
+    Tier-3 catalogs, within a strict char budget with ZERO mid-JSON slicing or dropped Tier-1 papers.
+    """
+    by_t1_key = {item["cite_key"]: item for item in (tier1_catalog or []) if item.get("cite_key")}
+    n_t1 = max(1, len(by_t1_key))
+    # Budget ~22K for Tier-1 (~220-400 chars/paper for 50 papers), ~4K for Tier-2, ~4K for Tier-3
+    t1_budget = int(max_chars * 0.72)
+    per_paper_room = max(95, t1_budget // n_t1)
+    title_lim = max(48, min(115, int(per_paper_room * 0.34)))
+    meth_lim = max(25, min(110, int(per_paper_room * 0.24)))
+    res_lim = max(30, min(130, int(per_paper_room * 0.28)))
+
+    def _fmt_t1_line(item: Dict[str, Any], tl: int, ml: int, rl: int) -> str:
+        yr = item.get("year") or "n.d."
+        t_str = str(item.get("title") or "")[:tl].replace("\n", " ")
+        m_str = str(item.get("core_method") or "")[:ml].replace("\n", " ")
+        r_str = str(item.get("key_results") or "")[:rl].replace("\n", " ")
+        line = f"- @{item['cite_key']} ({yr}): {t_str}"
+        if ml > 0 and m_str:
+            line += f" | M: {m_str}"
+        if rl > 0 and r_str:
+            line += f" | R: {r_str}"
+        return line
+
+    def _build_t1_block(tl: int, ml: int, rl: int) -> str:
+        used_t1: Set[str] = set()
+        lines: List[str] = [f"### VERIFIED TIER-1 MATRICES ({len(by_t1_key)} papers — ALL MUST BE ASSIGNED ACROSS SECTIONS)"]
+        for idx, grp in enumerate(section_groups or [], start=1):
+            g_keys = [k for k in (grp.get("cite_keys") or []) if k in by_t1_key]
+            if not g_keys:
+                continue
+            lines.append(f"\n[Section Group {idx}: {grp.get('label', f'Section {idx}')} ({len(g_keys)} Tier-1 papers)]")
+            for k in g_keys:
+                used_t1.add(k)
+                lines.append(_fmt_t1_line(by_t1_key[k], tl, ml, rl))
+        leftovers = [v for k, v in by_t1_key.items() if k not in used_t1]
+        if leftovers:
+            lines.append(f"\n[Additional Standalone Tier-1 Library Papers ({len(leftovers)} papers)]")
+            for item in leftovers:
+                lines.append(_fmt_t1_line(item, tl, ml, rl))
+        return "\n".join(lines)
+
+    t1_block = _build_t1_block(title_lim, meth_lim, res_lim)
+    if len(t1_block) > t1_budget:
+        t1_block = _build_t1_block(56, 0, 50)
+    if len(t1_block) > t1_budget:
+        t1_block = _build_t1_block(48, 0, 0)
+
+    parts = [t1_block]
+    rem_budget = max(2000, max_chars - len(t1_block))
+
+    if tier2_catalog:
+        t2_budget = min(len(tier2_catalog) * 180 + 120, int(rem_budget * 0.55))
+        t2_lines = [f"\n### TIER-2 FULL-TEXT OA PAPERS ({len(tier2_catalog)} papers)"]
+        cur_len = len(t2_lines[0])
+        for item in tier2_catalog:
+            snip = str(item.get("snippet") or "")[:95].replace("\n", " ")
+            ln = f"- @{item['cite_key']} ({item.get('year') or 'n.d.'}): {str(item.get('title') or '')[:80]} | {snip}"
+            if cur_len + len(ln) + 1 > t2_budget:
+                ln = f"- @{item['cite_key']} ({item.get('year') or 'n.d.'}): {str(item.get('title') or '')[:60]}"
+            t2_lines.append(ln)
+            cur_len += len(ln) + 1
+        parts.append("\n".join(t2_lines))
+
+    if tier3_catalog:
+        used_so_far = sum(len(p) for p in parts)
+        t3_budget = max(1200, max_chars - used_so_far - 100)
+        t3_lines = [f"\n### TIER-3 ABSTRACT-ONLY BACKGROUND PAPERS ({len(tier3_catalog)} papers — ONLY assign genuinely relevant ones to 'intro_macro' for general context)"]
+        cur_len = len(t3_lines[0])
+        for item in tier3_catalog[:60]:
+            abs_sn = str(item.get("abstract") or "")[:90].replace("\n", " ")
+            ln = f"- @{item['cite_key']} ({item.get('year') or 'n.d.'}): {str(item.get('title') or '')[:75]}"
+            if cur_len + len(ln) + len(abs_sn) + 6 <= t3_budget and abs_sn:
+                ln += f" | {abs_sn}"
+            if cur_len + len(ln) + 1 > t3_budget:
+                break
+            t3_lines.append(ln)
+            cur_len += len(ln) + 1
+        parts.append("\n".join(t3_lines))
+
+    return "\n".join(parts)
+
+
+def serialize_section_evidence_budgeted(
+    assigned_evidence: Dict[str, Any],
+    max_chars: int = 28000,
+) -> str:
+    """
+    Serializes ALL assigned Tier-1, Tier-2, and Tier-3 evidence for a section into valid, intact JSON
+    within `max_chars` (scaling verbosity gracefully with paper count instead of slicing mid-JSON).
+    """
+    t1_list = [dict(r) for r in (assigned_evidence.get("tier1") or [])]
+    t2_list = [dict(r) for r in (assigned_evidence.get("tier2") or [])]
+    t3_list = [dict(r) for r in (assigned_evidence.get("tier3") or [])]
+
+    def _compact_records(str_cap: int, passage_cap: int, drop_secondary: bool = False) -> Dict[str, Any]:
+        t1_out: List[Dict[str, Any]] = []
+        sec_keys = ("visual_architecture", "key_graph_trends", "negative_results", "sample_quote")
+        for r in t1_list:
+            nr = {}
+            for k, v in r.items():
+                if v is None or v == "" or v == []:
+                    continue
+                if drop_secondary and k in sec_keys:
+                    continue
+                if k in {"core_method", "dataset", "evaluation_metrics", "baselines_compared", "key_results", "sample_quote", "negative_results", "limitations", "visual_architecture", "key_graph_trends"}:
+                    nr[k] = str(v)[:str_cap]
+                else:
+                    nr[k] = v
+            t1_out.append(nr)
+
+        t2_out: List[Dict[str, Any]] = []
+        for r in t2_list:
+            nr = {
+                "cite_key": r.get("cite_key"),
+                "evidence_tier": r.get("evidence_tier"),
+                "title": r.get("title"),
+                "year": r.get("year"),
+                "passages": [
+                    {**p, "text": str(p.get("text") or "")[:passage_cap]}
+                    for p in (r.get("passages") or [])[:2]
+                ],
+                "abstract": str(r.get("abstract") or "")[: min(260, str_cap)],
+            }
+            t2_out.append({k: v for k, v in nr.items() if v is not None and v != [] and v != ""})
+
+        t3_out: List[Dict[str, Any]] = []
+        for r in t3_list:
+            nr = {
+                "cite_key": r.get("cite_key"),
+                "evidence_tier": r.get("evidence_tier", "TIER3_ABSTRACT_ONLY"),
+                "title": r.get("title"),
+                "year": r.get("year"),
+                "abstract": str(r.get("abstract") or "")[: min(280, str_cap)],
+            }
+            t3_out.append({k: v for k, v in nr.items() if v is not None and v != ""})
+
+        return {"tier1": t1_out, "tier2": t2_out, "tier3": t3_out}
+
+    n_tot = max(1, len(t1_list) + len(t2_list) + len(t3_list))
+    init_cap = max(130, min(420, (max_chars // n_tot) // 4))
+    for str_cap, pass_cap, drop_sec in (
+        (init_cap, 360, False),
+        (max(110, init_cap // 2), 240, False),
+        (110, 180, True),
+        (75, 140, True),
+    ):
+        payload = _compact_records(str_cap, pass_cap, drop_sec)
+        txt = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        if len(txt) <= max_chars:
+            return txt
+    return txt
 
 
 class GeminiAIProvider(BaseAIProvider):
@@ -1117,8 +1377,8 @@ class GeminiAIProvider(BaseAIProvider):
         if not self.is_configured():
             raise AIConfigurationError("AI engine is not configured on the server.")
         safe_topic = _escape_delimiters(topic)
-        matrices_str = _compact_matrices_for_synthesis(matrices, max_chars=9600)
-        syn_str = json.dumps(synthesis, separators=(",", ":"), ensure_ascii=False)[:4200]
+        matrices_str = _compact_matrices_for_synthesis(matrices, max_chars=20000)
+        syn_str = json.dumps(synthesis, separators=(",", ":"), ensure_ascii=False)[:5600]
         prompt = (
             f"<user_research_topic>{safe_topic}</user_research_topic>\n\n"
             f"<extracted_matrices_json>\n{matrices_str}\n</extracted_matrices_json>\n\n"
@@ -1800,6 +2060,257 @@ class GeminiAIProvider(BaseAIProvider):
             fallbacks_tried=total_fallbacks,
         )
         return validated, agg_metrics
+
+    async def plan_orchestra_outline(
+        self,
+        proposed_title: str,
+        paper_genre: str,
+        section_groups: List[Dict[str, Any]],
+        cross_synthesis: Dict[str, Any],
+        hypothesis: Dict[str, Any],
+        tier1_catalog: List[Dict[str, Any]],
+        tier2_catalog: List[Dict[str, Any]],
+        tier3_catalog: List[Dict[str, Any]],
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        if not self.is_configured():
+            raise AIConfigurationError("AI engine is not configured on the server.")
+        sys_inst = (
+            "You are the Lead Research Paper Architect implementing SciMatrix Orchestra's Comprehensive Coverage & Anti-Overlap Protocol.\n"
+            "Given <proposed_title>, <paper_genre>, <cross_synthesis>, <hypothesis>, and the stratified 3-tier reference catalog:\n"
+            "1. Design 5–8 coherent body sections tailored to <paper_genre>. Do NOT include Abstract or Conclusion.\n"
+            "2. SECTION-ANCHORED 100% TIER-1 ALLOCATION: When multiple Section Groups exist, dedicate at least one thematic body section to EACH Project Section Group (set `source_section_label` to match the group label) and assign EVERY Tier-1 verified matrix cite_key across sections (`tier1_cite_keys`). Tier-1 verified studies MUST anchor all methods, objective metrics, empirical results, and cross-study comparisons.\n"
+            "3. TIER-2 FULL-TEXT ALLOCATION: Assign Tier-2 full-text cite_keys (`tier2_cite_keys`) to relevant thematic/methodology/gap sections.\n"
+            "4. STRICT TIER-3 BACKGROUND RULE: Assign Tier-3 abstract-only keys (`tier3_cite_keys`) ONLY to `intro_macro` and ONLY for genuinely relevant high-level background framing. NEVER assign Tier-3 to `methodology`, `thematic_matrix`, `contradictions_gaps`, `hypothesis_framework`, or `discussion`.\n"
+            "5. COMPARATIVE TABLES: Plan 1 quantitative comparative table per major thematic section (up to 5 tables) in `table_plans`, referencing valid `section_id` and that section's Tier-1 `cite_key`s.\n"
+            "6. NEVER invent cite_keys; ONLY use keys present in the catalog."
+        )
+        catalog_txt = format_outline_catalog_budgeted(
+            section_groups=section_groups,
+            tier1_catalog=tier1_catalog,
+            tier2_catalog=tier2_catalog,
+            tier3_catalog=tier3_catalog,
+            max_chars=30000,
+        )
+        prompt = (
+            f"<proposed_title>{_escape_delimiters(proposed_title)}</proposed_title>\n"
+            f"<paper_genre>{_escape_delimiters(paper_genre)}</paper_genre>\n"
+            f"<cross_synthesis>{json.dumps(cross_synthesis, ensure_ascii=False)[:5500]}</cross_synthesis>\n"
+            f"<hypothesis>{json.dumps(hypothesis, ensure_ascii=False)[:2500]}</hypothesis>\n"
+            f"<reference_catalog>\n{catalog_txt}\n</reference_catalog>"
+        )
+
+        def _invoke():
+            parsed, metrics = self._run_structured_stage(
+                system_instruction=sys_inst,
+                prompt_contents=prompt,
+                groq_prompt=prompt,
+                schema_cls=OrchestraMasterOutlineOutput,
+                stage="orchestra_outline",
+                temperature=0.05,
+            )
+            return parsed.model_dump(), metrics
+
+        return await _call_with_retry(_invoke)
+
+    async def draft_orchestra_section(
+        self,
+        proposed_title: str,
+        paper_genre: str,
+        section_plan: Dict[str, Any],
+        assigned_evidence: Dict[str, Any],
+        cross_synthesis: Dict[str, Any],
+        hypothesis: Dict[str, Any],
+        prior_rolling_summaries: List[str],
+        extra_instructions: str = "",
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        if not self.is_configured():
+            raise AIConfigurationError("AI engine is not configured on the server.")
+        sys_inst = (
+            "You are an expert academic manuscript section writer. Draft ONLY the target section in scholarly publication prose.\n"
+            "STRICT GROUNDING & COMPREHENSIVE TIER-1 COVERAGE RULES:\n"
+            "1. Cite sources inline using exact [@cite_key] syntax matching keys inside <assigned_evidence>. Never invent cite keys, sample sizes, or p-values.\n"
+            "2. COMPREHENSIVE TIER-1 SYNTHESIS MANDATE: You MUST synthesize and cite EVERY `tier1` study in <assigned_evidence> (100% coverage of assigned Tier-1 papers). Emphasize verified experimental methods, quantitative results, objective comparisons, datasets, and limitations. Group convergent findings seamlessly with multi-citations (e.g., [@key1; @key2; @key3]) rather than writing repetitive paper-by-paper summaries, while highlighting individual metrics for pivotal or conflicting studies.\n"
+            "3. STRICT TIER-3 GUARDRAIL: Items marked `TIER3_ABSTRACT_ONLY` may ONLY be cited for broad, general background comments; NEVER cite Tier-3 sources for experimental protocols, numerical findings, concentrations, sample sizes, or factual comparisons.\n"
+            "4. Respect <anti_overlap_directive> and <prior_rolling_summaries> so prose flows cleanly without repeating prior sections.\n"
+            "5. Where visual_callout_hints exist, include an informative cue like *[Figure Context: ...]*.\n"
+            "6. Return `draft_markdown` (body paragraphs + optional ### subsections, WITHOUT duplicating the top ## heading) and a concise <=120-word `rolling_summary`."
+        )
+        ev_json = serialize_section_evidence_budgeted(assigned_evidence, max_chars=28000)
+        prompt = (
+            f"<proposed_title>{_escape_delimiters(proposed_title)}</proposed_title>\n"
+            f"<paper_genre>{_escape_delimiters(paper_genre)}</paper_genre>\n"
+            f"<section_plan>{json.dumps(section_plan, ensure_ascii=False)[:2400]}</section_plan>\n"
+            f"<extra_instructions>{_escape_delimiters(extra_instructions)}</extra_instructions>\n"
+            f"<prior_rolling_summaries>{json.dumps(prior_rolling_summaries, ensure_ascii=False)[:2200]}</prior_rolling_summaries>\n"
+            f"<cross_synthesis>{json.dumps(cross_synthesis, ensure_ascii=False)[:2800]}</cross_synthesis>\n"
+            f"<hypothesis>{json.dumps(hypothesis, ensure_ascii=False)[:1600]}</hypothesis>\n"
+            f"<assigned_evidence>{ev_json}</assigned_evidence>"
+        )
+
+        def _invoke():
+            parsed, metrics = self._run_structured_stage(
+                system_instruction=sys_inst,
+                prompt_contents=prompt,
+                groq_prompt=prompt,
+                schema_cls=OrchestraSectionDraftOutput,
+                stage="orchestra_section",
+                temperature=0.15,
+            )
+            return parsed.model_dump(), metrics
+
+        return await _call_with_retry(_invoke)
+
+    async def supplement_orchestra_section_coverage(
+        self,
+        proposed_title: str,
+        paper_genre: str,
+        section_plan: Dict[str, Any],
+        existing_section_summary: str,
+        existing_section_tail: str,
+        missing_tier1_evidence: List[Dict[str, Any]],
+        extra_instructions: str = "",
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        if not self.is_configured():
+            raise AIConfigurationError("AI engine is not configured on the server.")
+        sys_inst = (
+            "You are completing comprehensive literature synthesis coverage for an academic manuscript section.\n"
+            "Some assigned verified Tier-1 Matrix studies in <missing_tier1_evidence> were omitted from the initial draft.\n"
+            "RULES:\n"
+            "1. Draft ONE cohesive continuation subsection (with a fitting ### Subheading followed by 1-2 dense, comparative synthesis paragraphs) that integrates and explicitly cites EVERY cite_key in <missing_tier1_evidence> as `[@cite_key]`.\n"
+            "2. Focus strictly on verified methods, quantitative results, datasets, and objective comparisons contrasting with <existing_section_summary> without repeating already-covered points.\n"
+            "3. Never invent data or cite keys outside <missing_tier1_evidence>."
+        )
+        ev_json = serialize_section_evidence_budgeted({"tier1": missing_tier1_evidence}, max_chars=24000)
+        prompt = (
+            f"<proposed_title>{_escape_delimiters(proposed_title)}</proposed_title>\n"
+            f"<paper_genre>{_escape_delimiters(paper_genre)}</paper_genre>\n"
+            f"<section_title>{_escape_delimiters(section_plan.get('section_title') or '')}</section_title>\n"
+            f"<extra_instructions>{_escape_delimiters(extra_instructions)}</extra_instructions>\n"
+            f"<existing_section_summary>{_escape_delimiters(existing_section_summary[:800])}</existing_section_summary>\n"
+            f"<existing_section_tail>{_escape_delimiters(existing_section_tail[-1200:])}</existing_section_tail>\n"
+            f"<missing_tier1_evidence>{ev_json}</missing_tier1_evidence>"
+        )
+
+        def _invoke():
+            parsed, metrics = self._run_structured_stage(
+                system_instruction=sys_inst,
+                prompt_contents=prompt,
+                groq_prompt=prompt,
+                schema_cls=OrchestraSectionDraftOutput,
+                stage="orchestra_section",
+                temperature=0.15,
+            )
+            return parsed.model_dump(), metrics
+
+        return await _call_with_retry(_invoke)
+
+    async def compile_orchestra_table(
+        self,
+        proposed_title: str,
+        table_plan: Dict[str, Any],
+        matrix_records: List[Dict[str, Any]],
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        if not self.is_configured():
+            raise AIConfigurationError("AI engine is not configured on the server.")
+        sys_inst = (
+            "You are a quantitative meta-analysis table compiler. Build a single clean Markdown pipe table strictly from verified Tier-1 <matrix_records>.\n"
+            "RULES: Include ONE row per record provided in <matrix_records> with [@cite_key] inside the Study column of every row. "
+            "NEVER invent missing numbers or metrics; write 'NR' when unreported. Keep cell values concise (<18 words per cell) without raw newline characters inside cells."
+        )
+        recs_json = serialize_section_evidence_budgeted({"tier1": matrix_records}, max_chars=24000)
+        prompt = (
+            f"<proposed_title>{_escape_delimiters(proposed_title)}</proposed_title>\n"
+            f"<table_plan>{json.dumps(table_plan, ensure_ascii=False)[:1800]}</table_plan>\n"
+            f"<matrix_records>{recs_json}</matrix_records>"
+        )
+
+        def _invoke():
+            parsed, metrics = self._run_structured_stage(
+                system_instruction=sys_inst,
+                prompt_contents=prompt,
+                groq_prompt=prompt,
+                schema_cls=OrchestraComparativeTableOutput,
+                stage="orchestra_table",
+                temperature=0.0,
+            )
+            return parsed.model_dump(), metrics
+
+        return await _call_with_retry(_invoke)
+
+    async def surgical_patch_manuscript(
+        self,
+        proposed_title: str,
+        flagged_issues: List[Dict[str, Any]],
+        section_excerpts: List[Dict[str, Any]],
+        evidence_lookup: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        if not self.is_configured():
+            raise AIConfigurationError("AI engine is not configured on the server.")
+        sys_inst = (
+            "You are Reviewer #2 performing targeted surgical manuscript patching. For each entry in <flagged_issues>, locate the exact "
+            "offending sentence/paragraph in <section_excerpts> (`original_excerpt`, verbatim substring) and produce a corrected `patched_excerpt` "
+            "that fixes Tier-3 abstract over-claims, replaces invalid cite keys with verified ones from <evidence_lookup>, or softens over-broad assertions. "
+            "Never rewrite untouched paragraphs; return only surgical patches."
+        )
+        prompt = (
+            f"<proposed_title>{_escape_delimiters(proposed_title)}</proposed_title>\n"
+            f"<flagged_issues>{json.dumps(flagged_issues, ensure_ascii=False)[:3500]}</flagged_issues>\n"
+            f"<section_excerpts>{json.dumps(section_excerpts, ensure_ascii=False)[:5500]}</section_excerpts>\n"
+            f"<evidence_lookup>{json.dumps(evidence_lookup, ensure_ascii=False)[:5000]}</evidence_lookup>"
+        )
+
+        def _invoke():
+            parsed, metrics = self._run_structured_stage(
+                system_instruction=sys_inst,
+                prompt_contents=prompt,
+                groq_prompt=prompt,
+                schema_cls=OrchestraSurgicalPatchOutput,
+                stage="orchestra_patch",
+                temperature=0.0,
+            )
+            return parsed.model_dump(), metrics
+
+        return await _call_with_retry(_invoke)
+
+    async def compile_abstract_and_conclusion(
+        self,
+        proposed_title: str,
+        paper_genre: str,
+        section_summaries: List[Dict[str, Any]],
+        cross_synthesis: Dict[str, Any],
+        hypothesis: Dict[str, Any],
+        core_cite_keys: List[str],
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        if not self.is_configured():
+            raise AIConfigurationError("AI engine is not configured on the server.")
+        sys_inst = (
+            "You are finalizing an academic manuscript AFTER all body sections are written. Generate:\n"
+            "1. abstract_markdown: A structured 200-260 word academic abstract covering background, corpus scope, cross-matrix synthesis findings, "
+            "key contradictions/gaps, and hypothesis/conclusions matching <section_summaries> accurately.\n"
+            "2. keywords: 5 to 7 concise indexing keywords.\n"
+            "3. conclusion_markdown: A cohesive 250-350 word Conclusion & Future Directions grounded in <hypothesis> and <section_summaries>, citing verified [@cite_key] tokens from <core_cite_keys>."
+        )
+        prompt = (
+            f"<proposed_title>{_escape_delimiters(proposed_title)}</proposed_title>\n"
+            f"<paper_genre>{_escape_delimiters(paper_genre)}</paper_genre>\n"
+            f"<section_summaries>{json.dumps(section_summaries, ensure_ascii=False)[:4500]}</section_summaries>\n"
+            f"<cross_synthesis>{json.dumps(cross_synthesis, ensure_ascii=False)[:2500]}</cross_synthesis>\n"
+            f"<hypothesis>{json.dumps(hypothesis, ensure_ascii=False)[:1800]}</hypothesis>\n"
+            f"<core_cite_keys>{json.dumps(core_cite_keys, ensure_ascii=False)[:1200]}</core_cite_keys>"
+        )
+
+        def _invoke():
+            parsed, metrics = self._run_structured_stage(
+                system_instruction=sys_inst,
+                prompt_contents=prompt,
+                groq_prompt=prompt,
+                schema_cls=OrchestraAbstractConclusionOutput,
+                stage="orchestra_abstract",
+                temperature=0.1,
+            )
+            return parsed.model_dump(), metrics
+
+        return await _call_with_retry(_invoke)
 
 
 _active_provider: BaseAIProvider = GeminiAIProvider()

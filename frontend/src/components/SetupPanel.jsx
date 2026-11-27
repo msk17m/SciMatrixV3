@@ -25,6 +25,8 @@ export default function SetupPanel({
   onUploadFiles,
   onImportUrl,
   onDeletePaper,
+  onClearAll,
+  onDismissError,
   onAnalyze,
   onOpenWorkspace,
   onOpenBilling,
@@ -33,7 +35,15 @@ export default function SetupPanel({
   const [dragActive, setDragActive] = useState(false);
   const [urlInput, setUrlInput] = useState("");
   const [importingUrl, setImportingUrl] = useState(false);
-  const [showSemanticSearch, setShowSemanticSearch] = useState(true);
+  const [showSemanticSearch, setShowSemanticSearch] = useState(Boolean(initialSearchQuery));
+  const [showAdvancedSourceOpts, setShowAdvancedSourceOpts] = useState(false);
+  const [hideChecklist, setHideChecklist] = useState(() => {
+    try {
+      return localStorage.getItem("scimatrix_hide_checklist") === "1";
+    } catch {
+      return false;
+    }
+  });
 
   useEffect(() => {
     if (initialSearchQuery) {
@@ -46,7 +56,6 @@ export default function SetupPanel({
   const maxPapers = mode === "full" ? maxFull : maxQuick;
   const matrixPassPkg = (platformConfig?.modular_packages || []).find((p) => p.code === "mod_matrix_29");
   const fullPassInr = Math.round(matrixPassPkg?.amount_inr ?? 29);
-  const fullPassRegInr = Math.round(matrixPassPkg?.regular_inr ?? 59);
   const hasFullEntitlement =
     user?.role === "admin" ||
     (user?.full_review_credits || 0) > 0 ||
@@ -78,6 +87,14 @@ export default function SetupPanel({
     }
   };
 
+  const canClearAll = Boolean(papers.length > 0 || (topic || "").trim() || urlInput.trim());
+
+  const handleClearAll = async () => {
+    if (isProcessing || importingUrl || !onClearAll) return;
+    const ok = await onClearAll();
+    if (ok) setUrlInput("");
+  };
+
   const handleUrlSubmit = async (e) => {
     e.preventDefault();
     if (!urlInput.trim() || isProcessing || importingUrl || papers.length >= maxPapers) return;
@@ -90,107 +107,146 @@ export default function SetupPanel({
     }
   };
 
+  const handleDismissChecklist = () => {
+    setHideChecklist(true);
+    try {
+      localStorage.setItem("scimatrix_hide_checklist", "1");
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const checklistSteps = [
+    { label: "1. Add 2–20 Sources", done: papers.length >= 2 || Boolean(results?.matrices?.length) },
+    { label: "2. Extract Matrix", done: Boolean(results?.matrices?.length) },
+    { label: "3. Gaps & Hypothesis", done: Boolean(results?.hypothesis?.tentative_hypothesis) },
+    { label: "4. Draft Full Paper", done: false },
+  ];
+
   return (
     <div className="upload-dashboard-card">
       <div className="dashboard-hero">
-        <h1>Centralized Research Upload &amp; Discovery Dashboard</h1>
+        <h1>Research Synthesis &amp; Paper Workspace</h1>
         <p>
-          Organize multi-sub-topic thesis projects, search 250M+ academic works via AI Semantic Search, or upload
-          2 to 20 PDFs for 20-column grounded extraction and Lock 4 verbatim page-quote verification.
+          Upload 2–{maxFull} PDFs for a grounded 20-column Study Matrix, or organize 20–200+ works into multi-section thesis drafts.
         </p>
       </div>
 
-      {/* SECTION 1 (TOP): Dedicated Multi-Sub-Topic Project Organizer + AI Semantic Search Header Cards */}
-      <div className="top-feature-sections-grid">
-        {/* 1A: Multi-Sub-Topic Project & One-Input Thesis Orchestrator */}
-        <div className="dedicated-top-card project-top-card">
-          <div className="dedicated-card-head">
-            <div>
-              <span className="studio-eyebrow">One-Input PDF + Excel + RIS + BibTeX</span>
-              <h3>Multi-Section Thesis &amp; Report Orchestrator</h3>
-            </div>
-            {activeProject && (
-              <span className="meta-chip risk-low">Attached</span>
-            )}
+      {/* Dismissible 4-Step Workflow Checklist */}
+      {!hideChecklist && (
+        <div className="workflow-checklist-bar" aria-label="Research Workflow Progress">
+          <div className="workflow-checklist-items">
+            {checklistSteps.map((st) => (
+              <span key={st.label} className={`workflow-check-item ${st.done ? "done" : ""}`}>
+                <span aria-hidden="true">{st.done ? "✓" : "○"}</span>
+                <span>{st.label}</span>
+              </span>
+            ))}
           </div>
-          <p className="dedicated-card-desc">
-            Drop multiple PDFs, Excel/CSV reference sheets, <code>.ris</code>, and <code>.bib</code> files in one place. AI designs report sections and allocates &le;{maxFull} papers per section matrix.
-          </p>
-          {activeProject ? (
-            <div className="attached-project-box">
-              <div>
-                <div style={{ fontSize: "0.72rem", color: "var(--text-muted)", fontWeight: 600 }}>Active Project</div>
-                <div style={{ fontWeight: 700, fontSize: "0.88rem", color: "var(--text-main)" }}>
-                  {activeProject.title}
-                  {activeSubtopic ? ` · Section: ${activeSubtopic}` : ""}
-                </div>
-              </div>
-              <div style={{ display: "flex", gap: "6px" }}>
-                {onOpenProjects && (
-                  <button type="button" className="btn-secondary" onClick={onOpenProjects}>
-                    Open Intake Board
-                  </button>
-                )}
-                {onClearProjectAttachment && (
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={onClearProjectAttachment}
-                    title="Detach session from project"
-                  >
-                    Detach
-                  </button>
-                )}
-              </div>
-            </div>
-          ) : (
+          <button
+            type="button"
+            className="btn-remove"
+            onClick={handleDismissChecklist}
+            aria-label="Hide workflow checklist"
+            title="Dismiss checklist"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {/* Focused Intent & Mode Bar (80/20 primary flows, progressive discovery & project launch) */}
+      <div className="setup-intent-strip">
+        <div className="setup-intent-left">
+          <div className="tier-segmented-control" role="group" aria-label="Extraction Mode">
             <button
               type="button"
-              className="btn-secondary"
-              style={{ width: "100%", justifyContent: "center", padding: "10px 14px", fontWeight: 700 }}
-              onClick={onOpenProjects}
+              className={`tier-seg-btn ${mode === "full" ? "active" : ""}`}
+              onClick={() => onModeSwitch("full")}
+              disabled={isProcessing}
+              title="Up to 20 papers · All 20 columns + Verbatim Quotes + Devil's Advocate"
             >
-              + Open One-Input Multi-Section Intake Hub →
+              Full · 20-Col ({user?.role === "admin" ? "Unlimited" : `₹${fullPassInr}`})
+            </button>
+            <button
+              type="button"
+              className={`tier-seg-btn ${mode === "quick" ? "active" : ""}`}
+              onClick={() => onModeSwitch("quick")}
+              disabled={isProcessing}
+              title="Up to 3 papers · 8 core columns · Free preview"
+            >
+              Quick · 8-Col ({user?.subscription ? "Pro" : `${user?.free_quick_runs_remaining || 0} Free`})
+            </button>
+          </div>
+
+          {mode === "full" && !hasFullEntitlement && (
+            <button type="button" className="link-btn" style={{ fontSize: "0.74rem", fontWeight: 700 }} onClick={onOpenBilling}>
+              Unlock Credits →
             </button>
           )}
         </div>
 
-        {/* 1B: AI Semantic Search Quick-Launch Section */}
-        <div className="dedicated-top-card search-top-card">
-          <div className="dedicated-card-head">
-            <div>
-              <span className="studio-eyebrow">OpenAlex · Semantic Scholar · arXiv · Crossref</span>
-              <h3>AI Semantic Paper Discovery (250M+ Works)</h3>
-            </div>
-            <span className="meta-chip">
-              Search Credits: <strong>{user?.search_credits ?? 0}</strong>
-            </span>
-          </div>
-          <p className="dedicated-card-desc">
-            Search 250M+ peer-reviewed papers with AI relevance screening, save directly to your Reference Library, or import open-access PDFs into this session.
-          </p>
+        <div className="setup-intent-actions">
           <button
             type="button"
-            className={showSemanticSearch ? "btn-primary" : "btn-secondary"}
-            style={{ width: "100%", justifyContent: "center", padding: "10px 14px" }}
+            className={`btn-secondary ${showSemanticSearch ? "active-intent" : ""}`}
             onClick={() => setShowSemanticSearch((prev) => !prev)}
           >
-            {showSemanticSearch ? "▾ AI Semantic Search Panel Active Below" : "🔍 Open AI Semantic Search Panel"}
+            {showSemanticSearch ? "▾ Hide Paper Search" : `🔍 Search 250M+ Works (${user?.search_credits ?? 0})`}
           </button>
+
+          {onOpenProjects && (
+            <button type="button" className="btn-secondary" onClick={onOpenProjects}>
+              {activeProject ? `📂 ${activeProject.title.slice(0, 22)}` : "📂 Multi-Section Project (20–200+)"}
+            </button>
+          )}
+
+          {sessionId && (
+            <button
+              type="button"
+              className="link-btn"
+              style={{ fontSize: "0.73rem", fontWeight: 700 }}
+              onClick={onStartFresh}
+              disabled={isProcessing}
+            >
+              + New Session
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Dedicated Expanded AI Semantic Search Section right above Tier/Upload */}
+      {/* Attached Project Context Chip (only shown when attached) */}
+      {activeProject && (
+        <div className="attached-project-box">
+          <div>
+            <div style={{ fontSize: "0.71rem", color: "var(--text-muted)", fontWeight: 600 }}>Attached Multi-Section Project</div>
+            <div style={{ fontWeight: 700, fontSize: "0.86rem", color: "var(--text-main)" }}>
+              {activeProject.title}
+              {activeSubtopic ? ` · Section: ${activeSubtopic}` : ""}
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: "6px" }}>
+            {onOpenProjects && (
+              <button type="button" className="btn-secondary" onClick={onOpenProjects}>
+                Intake Board
+              </button>
+            )}
+            {onClearProjectAttachment && (
+              <button type="button" className="btn-secondary" onClick={onClearProjectAttachment}>
+                Detach
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* On-Demand AI Semantic Search Drawer */}
       {showSemanticSearch && (
         <div className="dedicated-semantic-section">
           <div className="section-label">
             <span>AI Semantic Literature Search (250M+ Papers)</span>
-            <button
-              type="button"
-              className="link-btn"
-              onClick={() => setShowSemanticSearch(false)}
-            >
-              Minimize Search ▲
+            <button type="button" className="link-btn" onClick={() => setShowSemanticSearch(false)}>
+              Minimize ▲
             </button>
           </div>
           <PaperSearchPanel
@@ -208,147 +264,51 @@ export default function SetupPanel({
         </div>
       )}
 
-      {/* SECTION 2: Select Literature Review Tier */}
+      {/* Primary Step 1: Research Topic */}
       <div>
-        <div className="section-label">
-          <span>1. Select Literature Review Tier</span>
-          {sessionId && (
-            <button
-              type="button"
-              onClick={onStartFresh}
-              style={{
-                background: "transparent",
-                border: "none",
-                color: "var(--primary)",
-                cursor: "pointer",
-                fontSize: "0.73rem",
-                fontWeight: 700,
-              }}
-            >
-              + Start Fresh Session
-            </button>
-          )}
-        </div>
-
-        <div className="mode-grid">
-          <div
-            className={`mode-card ${mode === "full" ? "active" : ""}`}
-            onClick={() => onModeSwitch("full")}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => e.key === "Enter" && onModeSwitch("full")}
-          >
-            <div>
-              <div className="mode-card-title">
-                <span>Full Literature Review</span>
-                <div className="price-tag-group">
-                  <span className="price-promo">₹{fullPassInr}</span>
-                  {fullPassRegInr > fullPassInr && (
-                    <span className="price-strike">₹{fullPassRegInr}</span>
-                  )}
-                </div>
-              </div>
-              <div className="mode-card-desc">
-                Up to <strong>20 papers</strong> · All <strong>20 columns</strong> + Custom Columns · Multimodal Diagrams &amp; Plots ·
-                Verbatim Quotes · Devil&apos;s Advocate + <strong>2 Free Re-Runs</strong>.
-              </div>
-            </div>
-            <div className="chai-note-banner">
-              <div>
-                {hasFullEntitlement ? (
-                  <strong>
-                    Ready:{" "}
-                    {user?.role === "admin"
-                      ? "Admin Unlimited"
-                      : user?.subscription
-                      ? `Pro Quota (${user.subscription.monthly_quota - user.subscription.quota_used} left)`
-                      : `${user.full_review_credits} Full Credit(s) available`}
-                  </strong>
-                ) : (
-                  <>
-                    <strong>1 Full Credit (₹29) or Bundle required.</strong>{" "}
-                    <button
-                      type="button"
-                      className="link-btn"
-                      style={{ color: "#9a3412", fontWeight: 700 }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenBilling();
-                      }}
-                    >
-                      Add Credits / Passes →
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
-          </div>
-
-          <div
-            className={`mode-card ${mode === "quick" ? "active" : ""}`}
-            onClick={() => onModeSwitch("quick")}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => e.key === "Enter" && onModeSwitch("quick")}
-          >
-            <div>
-              <div className="mode-card-title">
-                <span>Quick Teaser Mode</span>
-                <span style={{ color: "var(--emerald)", fontSize: "0.76rem", fontWeight: 700 }}>
-                  {user?.subscription ? "UNLIMITED (PRO)" : `${user?.free_quick_runs_remaining || 0} FREE LEFT`}
-                </span>
-              </div>
-              <div className="mode-card-desc">
-                Up to <strong>3 papers</strong> (min 2) · <strong>8 core columns</strong> + Custom Fact Queries · Fast cross-synthesis &amp;
-                hypothesis preview.
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* SECTION 3: Research Topic & Confidentiality */}
-      <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-        <div>
-          <label className="section-label" htmlFor="topic-input">
-            <span>2. Proposed Research Topic / Research Question</span>
-            <span>Min 3 chars</span>
-          </label>
-          <input
-            id="topic-input"
-            type="text"
-            className="input-field"
-            placeholder="e.g., mRNA-LNP delivery across Gaucher disease subtypes"
-            value={topic}
-            onChange={(e) => onTopicChange(e.target.value)}
-            maxLength={300}
-          />
-        </div>
-
-        <label className="confidential-toggle-card">
-          <input
-            type="checkbox"
-            checked={Boolean(isConfidential)}
-            onChange={(e) => onConfidentialChange && onConfidentialChange(e.target.checked)}
-            disabled={isProcessing}
-          />
-          <div>
-            <div style={{ fontWeight: 700, fontSize: "0.8rem", color: "var(--text-main)" }}>
-              Unpublished / Confidential Draft (Zone 2 Private Vault)
-            </div>
-            <div style={{ fontSize: "0.73rem", color: "var(--text-muted)", marginTop: "2px" }}>
-              Keeps these PDFs strictly isolated to your account and excludes them from the anonymized Zone 1 Global Matrix Cache.
-            </div>
-          </div>
+        <label className="section-label" htmlFor="topic-input">
+          <span>1. Proposed Research Topic / Title</span>
+          <span style={{ color: "var(--text-muted)" }}>Anchors Column 20 &amp; Hypothesis</span>
         </label>
+        <input
+          id="topic-input"
+          type="text"
+          className="input-field"
+          placeholder="e.g., mRNA-LNP delivery across Gaucher disease subtypes"
+          value={topic}
+          onChange={(e) => onTopicChange(e.target.value)}
+          maxLength={300}
+        />
       </div>
 
-      {/* SECTION 4: Upload Local PDFs or Import URL */}
+      {/* Primary Step 2: Upload Local PDFs */}
       <div>
         <div className="section-label">
-          <span>3. Upload Local PDFs or Import Direct URL (2 to {maxPapers} Papers)</span>
-          <span style={{ color: "var(--primary)", fontWeight: 700 }}>
-            {papers.length} / {maxPapers} In Session
+          <span>2. Research Papers (2 to {maxPapers} PDFs)</span>
+          <span className="section-label-actions">
+            {isConfidential && (
+              <span className="pill-badge emerald" style={{ fontSize: "0.68rem", padding: "2px 8px" }}>
+                🔒 Zone 2 Private
+              </span>
+            )}
+            <span style={{ color: "var(--primary)", fontWeight: 700 }}>
+              {papers.length} / {maxPapers} In Session
+            </span>
+            {canClearAll && onClearAll && (
+              <button
+                type="button"
+                className="btn-clear-all"
+                onClick={handleClearAll}
+                disabled={isProcessing || importingUrl}
+                title={
+                  results?.matrices?.length
+                    ? "Start a blank workspace. Your analyzed session stays in Session History."
+                    : "Remove all uploaded PDFs, the URL field, and the research topic in one go"
+                }
+              >
+                🗑 Clear PDFs &amp; Topic
+              </button>
+            )}
           </span>
         </div>
 
@@ -379,7 +339,7 @@ export default function SetupPanel({
             disabled={isProcessing || papers.length >= maxPapers}
           />
           <div className="dropzone-icon-wrap">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
               <polyline points="17 8 12 3 7 8" />
               <line x1="12" y1="3" x2="12" y2="15" />
@@ -388,29 +348,63 @@ export default function SetupPanel({
           <div style={{ fontWeight: 700, fontSize: "0.95rem", fontFamily: "var(--font-heading)", color: "var(--text-main)" }}>
             Drag &amp; Drop Research PDFs Here, or Click to Browse
           </div>
-          <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginTop: "4px" }}>
-            Strips Reference pages while preserving post-reference Appendices (max 50 MB / 80 pages per PDF)
+          <div style={{ fontSize: "0.76rem", color: "var(--text-muted)", marginTop: "4px" }}>
+            Auto-strips Reference pages while keeping Appendices (max 50 MB / 80 pages per PDF)
           </div>
         </label>
 
-        <form className="url-import-bar" onSubmit={handleUrlSubmit} style={{ marginTop: "10px" }}>
-          <input
-            type="text"
-            className="input-field"
-            placeholder="Or import arXiv ID / open-access PDF URL (e.g., 2310.06825 or https://arxiv.org/pdf/...)"
-            value={urlInput}
-            onChange={(e) => setUrlInput(e.target.value)}
-            disabled={isProcessing || importingUrl || papers.length >= maxPapers}
-          />
+        {/* Progressive Disclosure: Secondary URL/arXiv Import & Zone 2 Confidentiality */}
+        <div style={{ marginTop: "10px" }}>
           <button
-            type="submit"
-            className="btn-secondary"
-            style={{ whiteSpace: "nowrap", padding: "9px 14px" }}
-            disabled={!urlInput.trim() || isProcessing || importingUrl || papers.length >= maxPapers}
+            type="button"
+            className="setup-advanced-toggle"
+            onClick={() => setShowAdvancedSourceOpts((v) => !v)}
+            aria-expanded={showAdvancedSourceOpts}
           >
-            {importingUrl ? "Importing..." : "Import URL / arXiv"}
+            <span>{showAdvancedSourceOpts ? "▾" : "▸"} Import URL / arXiv &amp; Privacy Options</span>
           </button>
-        </form>
+
+          {showAdvancedSourceOpts && (
+            <div className="setup-advanced-drawer">
+              <form className="url-import-bar" onSubmit={handleUrlSubmit}>
+                <input
+                  type="text"
+                  className="input-field"
+                  aria-label="arXiv ID or open-access PDF URL"
+                  placeholder="arXiv ID or open-access PDF URL (e.g., 2310.06825 or https://arxiv.org/pdf/...)"
+                  value={urlInput}
+                  onChange={(e) => setUrlInput(e.target.value)}
+                  disabled={isProcessing || importingUrl || papers.length >= maxPapers}
+                />
+                <button
+                  type="submit"
+                  className="btn-secondary"
+                  style={{ whiteSpace: "nowrap", padding: "9px 14px" }}
+                  disabled={!urlInput.trim() || isProcessing || importingUrl || papers.length >= maxPapers}
+                >
+                  {importingUrl ? "Importing..." : "Import URL / arXiv"}
+                </button>
+              </form>
+
+              <label className="confidential-toggle-card">
+                <input
+                  type="checkbox"
+                  checked={Boolean(isConfidential)}
+                  onChange={(e) => onConfidentialChange && onConfidentialChange(e.target.checked)}
+                  disabled={isProcessing}
+                />
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: "0.8rem", color: "var(--text-main)" }}>
+                    Unpublished / Confidential Draft (Zone 2 Private Vault)
+                  </div>
+                  <div style={{ fontSize: "0.73rem", color: "var(--text-muted)", marginTop: "2px" }}>
+                    Keeps PDFs strictly isolated to your account and excludes them from the anonymized Zone 1 Global Cache.
+                  </div>
+                </div>
+              </label>
+            </div>
+          )}
+        </div>
 
         {papers.length > 0 && (
           <div className="paper-chips-grid">
@@ -432,6 +426,7 @@ export default function SetupPanel({
                     className="btn-remove"
                     onClick={() => onDeletePaper(p.id)}
                     title="Remove paper"
+                    aria-label={`Remove ${p.filename}`}
                     disabled={isProcessing}
                   >
                     ✕
@@ -443,11 +438,11 @@ export default function SetupPanel({
         )}
       </div>
 
-      {/* Action Buttons */}
+      {/* Primary Action Button */}
       <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
         {mode === "full" && !hasFullEntitlement && !results?.matrices?.length ? (
           <button type="button" className="btn-primary" onClick={onOpenBilling}>
-            Unlock Full 20-Column Review (₹29 Pass or Bundle)
+            Unlock Full 20-Column Review (₹{fullPassInr} Pass or Bundle)
           </button>
         ) : (
           <button
@@ -469,18 +464,27 @@ export default function SetupPanel({
             style={{ justifyContent: "center", padding: "10px" }}
             onClick={onOpenWorkspace}
           >
-            Open Full-Screen Study Matrix ({results.matrices.length} Papers Ready) →
+            Open Study Matrix ({results.matrices.length} Papers Ready) →
           </button>
         )}
       </div>
 
       {papers.length === 1 && (
         <div style={{ fontSize: "0.76rem", color: "var(--amber)", textAlign: "center" }}>
-          Upload at least 1 more paper (minimum 2 papers required for cross-synthesis).
+          Add at least 1 more paper (minimum 2 papers required for cross-synthesis).
         </div>
       )}
 
-      {errorMsg && <div className="alert-banner error">{errorMsg}</div>}
+      {errorMsg && (
+        <div className="alert-banner error" role="alert">
+          <span>{errorMsg}</span>
+          {onDismissError && (
+            <button type="button" className="btn-remove" onClick={onDismissError} aria-label="Dismiss error" title="Dismiss">
+              ✕
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

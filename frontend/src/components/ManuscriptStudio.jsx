@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, apiRequest, downloadManuscriptExport } from "../api";
+import FormattedManuscriptPreview from "./FormattedManuscriptPreview";
+import PaperOrchestraPanel from "./PaperOrchestraPanel";
 
 const CITATION_STYLES = [
   { id: "apa", label: "APA 7th" },
@@ -102,6 +104,7 @@ export default function ManuscriptStudio({
   projectId = null,
   topic = "",
   results = null,
+  autoOpenOrchestraKey = 0,
   onUserUpdated,
   onOpenBilling,
 }) {
@@ -135,11 +138,22 @@ export default function ManuscriptStudio({
   const [fallbackSearchResults, setFallbackSearchResults] = useState([]);
   const [searchingExternal, setSearchingExternal] = useState(false);
 
-  // AI Grounded Section Draft
+  // AI Grounded Section Draft & Orchestra 6-Agent Workbench + Document View Mode
   const [showDraftBox, setShowDraftBox] = useState(false);
+  const [showOrchestra, setShowOrchestra] = useState(() => Boolean(autoOpenOrchestraKey));
+  const [showSupportFinder, setShowSupportFinder] = useState(false);
+  const [editorView, setEditorView] = useState("preview"); // "preview" | "markdown"
+  const [citedVisualFigures, setCitedVisualFigures] = useState([]);
+  const [serverBibEntries, setServerBibEntries] = useState([]);
   const [draftSectionTitle, setDraftSectionTitle] = useState("Related Work");
   const [draftInstructions, setDraftInstructions] = useState("");
   const [drafting, setDrafting] = useState(false);
+
+  useEffect(() => {
+    if (autoOpenOrchestraKey > 0) {
+      setShowOrchestra(true);
+    }
+  }, [autoOpenOrchestraKey]);
 
   // Reviewer #2 Audit & Export
   const [auditing, setAuditing] = useState(false);
@@ -151,7 +165,7 @@ export default function ManuscriptStudio({
     try {
       const [msData, libData] = await Promise.all([
         apiRequest("/api/manuscripts"),
-        apiRequest("/api/library?limit=500").catch(() => ({ papers: [] })),
+        apiRequest("/api/library?limit=1000").catch(() => ({ items: [] })),
       ]);
 
       const msList = Array.isArray(msData?.manuscripts)
@@ -159,7 +173,9 @@ export default function ManuscriptStudio({
         : Array.isArray(msData)
         ? msData
         : [];
-      const libList = Array.isArray(libData?.papers)
+      const libList = Array.isArray(libData?.items)
+        ? libData.items
+        : Array.isArray(libData?.papers)
         ? libData.papers
         : Array.isArray(libData)
         ? libData
@@ -214,11 +230,29 @@ export default function ManuscriptStudio({
     setCitationStyle(ms.citation_style || "apa");
     setContent(ms.content_markdown || "");
     setAuditReport(parseJsonSafe(ms.last_audit ?? ms.last_audit_json, null));
+    setCitedVisualFigures(Array.isArray(ms.cited_visual_figures) ? ms.cited_visual_figures : []);
+    setServerBibEntries(
+      Array.isArray(ms.bibliography_preview?.bibliography_entries)
+        ? ms.bibliography_preview.bibliography_entries
+        : []
+    );
+    if ((ms.content_markdown || "").trim() && (!ms.cited_visual_figures || !ms.bibliography_preview)) {
+      apiRequest(`/api/manuscripts/${encodeURIComponent(ms.id)}`)
+        .then((fullMs) => {
+          if (Array.isArray(fullMs?.cited_visual_figures)) {
+            setCitedVisualFigures(fullMs.cited_visual_figures);
+          }
+          if (Array.isArray(fullMs?.bibliography_preview?.bibliography_entries)) {
+            setServerBibEntries(fullMs.bibliography_preview.bibliography_entries);
+          }
+        })
+        .catch(() => {});
+    }
     dirtyRef.current = false;
     setSaveState("saved");
   };
 
-  // Merge active session matrices + persistent reference library into unified searchable citations
+  // Merge active session matrices, server bibliography preview, + persistent reference library into unified citations
   const unifiedReferences = useMemo(() => {
     const mapByKey = new Map();
     const seenTitles = new Set();
@@ -238,8 +272,41 @@ export default function ManuscriptStudio({
         venue: lp.venue || "",
         doi: lp.doi || "",
         tier: lp.tier || "tier3_metadata",
+        project_id: lp.project_id || null,
+        source_session_id: lp.source_session_id || null,
         matrix,
       });
+    });
+
+    (serverBibEntries || []).forEach((be) => {
+      const ck = be?.cite_key;
+      if (!ck) return;
+      const existing = mapByKey.get(ck);
+      const beAuthors = Array.isArray(be.authors) ? be.authors : [];
+      if (existing) {
+        if ((!existing.authors || existing.authors.length === 0) && beAuthors.length > 0) {
+          existing.authors = beAuthors;
+        }
+        if ((!existing.year || existing.year === "n.d.") && be.publication_year) {
+          existing.year = be.publication_year;
+        }
+        if (!existing.venue && be.venue) existing.venue = be.venue;
+        if (!existing.doi && be.doi) existing.doi = be.doi;
+      } else {
+        const normTitle = String(be.title || "").toLowerCase().trim();
+        if (normTitle) seenTitles.add(normTitle);
+        mapByKey.set(ck, {
+          id: `bib_${ck}`,
+          cite_key: ck,
+          title: be.title || `Reference [@${ck}]`,
+          authors: beAuthors,
+          year: be.publication_year || "n.d.",
+          venue: be.venue || "",
+          doi: be.doi || "",
+          tier: "tier3_metadata",
+          matrix: null,
+        });
+      }
     });
 
     (results?.matrices || []).forEach((m, idx) => {
@@ -272,44 +339,97 @@ export default function ManuscriptStudio({
     });
 
     return Array.from(mapByKey.values());
-  }, [libraryPapers, results]);
+  }, [libraryPapers, serverBibEntries, results]);
 
   const refByCiteKey = useMemo(() => {
     const map = new Map();
-    unifiedReferences.forEach((r) => map.set(r.cite_key, r));
+    unifiedReferences.forEach((r) => {
+      if (r?.cite_key) {
+        map.set(r.cite_key, r);
+        map.set(String(r.cite_key).toLowerCase(), r);
+      }
+    });
     return map;
   }, [unifiedReferences]);
 
-  // Extract cited keys in exact order of appearance
+  // Extract cited keys in exact order of appearance (including multi-cite groups [@k1; @k2])
   const citedRefsOrdered = useMemo(() => {
     const seen = new Set();
     const ordered = [];
-    const regex = /\[@([a-zA-Z0-9_.-]+)\]|\\cite\{([^}]+)\}/g;
+    const regex = /\[([^\[\]]*@[A-Za-z0-9_:\-\.]+[^\[\]]*)\]|\\cite[pt]?\{([^{}]+)\}/g;
+    const atKeyRe = /@([A-Za-z0-9_:\-\.]+)/g;
     let match;
     while ((match = regex.exec(content || "")) !== null) {
-      const rawKeys = (match[1] || match[2] || "").split(/[,\s]+/).filter(Boolean);
-      rawKeys.forEach((k) => {
-        if (!seen.has(k)) {
-          seen.add(k);
-          const found = refByCiteKey.get(k);
-          if (found) {
-            ordered.push(found);
-          } else {
-            ordered.push({
-              id: k,
-              cite_key: k,
-              title: `Reference [@${k}]`,
-              authors: [],
-              year: "n.d.",
-              venue: "",
-              doi: "",
-            });
-          }
+      let keys = [];
+      if (match[1]) {
+        keys = Array.from(match[1].matchAll(atKeyRe)).map((m) =>
+          m[1].replace(/[.,;:]+$/, "")
+        );
+      } else if (match[2]) {
+        keys = match[2]
+          .split(/[,\s]+/)
+          .map((k) => k.trim().replace(/[.,;:]+$/, ""))
+          .filter(Boolean);
+      }
+      keys.forEach((k) => {
+        const lk = k.toLowerCase();
+        if (!lk || seen.has(lk)) return;
+        seen.add(lk);
+        const found = refByCiteKey.get(k) || refByCiteKey.get(lk);
+        if (found) {
+          ordered.push(found);
+        } else {
+          ordered.push({
+            id: k,
+            cite_key: k,
+            title: `Reference [@${k}]`,
+            authors: [],
+            year: "n.d.",
+            venue: "",
+            doi: "",
+          });
         }
       });
     }
     return ordered;
   }, [content, refByCiteKey]);
+
+  const activeManuscript = useMemo(
+    () => manuscripts.find((m) => m.id === activeId) || null,
+    [manuscripts, activeId]
+  );
+
+  const tierCounts = useMemo(() => {
+    let tier1 = 0;
+    let tier2 = 0;
+    let tier3 = 0;
+    unifiedReferences.forEach((r) => {
+      if (r.tier === "tier1_matrix") tier1 += 1;
+      else if (r.tier === "tier2_fulltext") tier2 += 1;
+      else tier3 += 1;
+    });
+    return { tier1, tier2, tier3 };
+  }, [unifiedReferences]);
+
+  const scopedTierCounts = useMemo(() => {
+    const effProjId = projectId || activeManuscript?.project_id || null;
+    const effSessId = sessionId || activeManuscript?.session_id || null;
+    if (!effProjId && !effSessId) return tierCounts;
+    const matching = unifiedReferences.filter((r) => {
+      if (effProjId) return r.project_id === effProjId;
+      return r.source_session_id === effSessId || String(r.id || "").startsWith("matrix_");
+    });
+    if (matching.length === 0) return tierCounts;
+    let tier1 = 0;
+    let tier2 = 0;
+    let tier3 = 0;
+    matching.forEach((r) => {
+      if (r.tier === "tier1_matrix") tier1 += 1;
+      else if (r.tier === "tier2_fulltext") tier2 += 1;
+      else tier3 += 1;
+    });
+    return { tier1, tier2, tier3 };
+  }, [unifiedReferences, projectId, sessionId, activeManuscript, tierCounts]);
 
   const wordCount = useMemo(() => {
     const trimmed = (content || "").trim();
@@ -333,6 +453,12 @@ export default function ManuscriptStudio({
       const updated = res?.manuscript || res;
       if (updated?.id) {
         setManuscripts((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+        if (Array.isArray(updated.cited_visual_figures)) {
+          setCitedVisualFigures(updated.cited_visual_figures);
+        }
+        if (Array.isArray(updated.bibliography_preview?.bibliography_entries)) {
+          setServerBibEntries(updated.bibliography_preview.bibliography_entries);
+        }
       }
       dirtyRef.current = false;
       setSaveState("saved");
@@ -471,6 +597,7 @@ export default function ManuscriptStudio({
       const selected = content.slice(start, end).trim();
       if (selected.length >= 6 && selected.length <= 600) {
         setSentenceQuery(selected);
+        setShowSupportFinder(true);
       }
     }
     checkCiteTrigger(content, end);
@@ -716,6 +843,17 @@ export default function ManuscriptStudio({
             ))}
           </select>
 
+          <button
+            type="button"
+            className="btn-primary"
+            style={{ width: "auto", padding: "7px 13px", fontSize: "0.76rem" }}
+            disabled={!activeId || Boolean(exportingFmt)}
+            onClick={() => handleManuscriptExport("docx")}
+            title="Download formatted Academic Word Document with headings, tables, figures & references"
+          >
+            {exportingFmt === "docx" ? "Building Word..." : "⬇ Word (.docx)"}
+          </button>
+
           <span className="pill-badge" style={{ fontFamily: "var(--font-mono)", fontSize: "0.7rem" }}>
             {saveState === "saving" ? "Saving..." : saveState === "dirty" ? "Unsaved edits" : "✓ Autosaved"}
           </span>
@@ -735,8 +873,8 @@ export default function ManuscriptStudio({
         </div>
       </div>
 
-      {error && <div className="alert-banner error">{error}</div>}
-      {infoMsg && <div className="alert-banner success">{infoMsg}</div>}
+      {error && <div className="alert-banner error" role="alert" aria-live="assertive">{error}</div>}
+      {infoMsg && <div className="alert-banner success" role="status" aria-live="polite">{infoMsg}</div>}
 
       {/* Main Split-Screen Workspace */}
       <div className="manuscript-split-layout">
@@ -764,26 +902,64 @@ export default function ManuscriptStudio({
           <div className="studio-action-bar">
             <button
               type="button"
+              className="btn-primary"
+              style={{ width: "auto", padding: "7px 14px", fontSize: "0.78rem" }}
+              disabled={!activeId}
+              onClick={() => setShowOrchestra((v) => !v)}
+            >
+              {showOrchestra ? "▾ Hide Orchestra" : "🎼 Orchestra (6-Agent Draft)"}
+            </button>
+
+            <div className="doc-view-toggle" role="group" aria-label="Manuscript View Mode">
+              <button
+                type="button"
+                className={`tier-seg-btn ${editorView === "preview" ? "active" : ""}`}
+                onClick={() => setEditorView("preview")}
+              >
+                📄 Document View
+              </button>
+              <button
+                type="button"
+                className={`tier-seg-btn ${editorView === "markdown" ? "active" : ""}`}
+                onClick={() => setEditorView("markdown")}
+              >
+                ✏️ Edit Source
+              </button>
+            </div>
+
+            <button
+              type="button"
               className="btn-secondary"
               disabled={!activeId}
               onClick={() => {
-                const ta = textareaRef.current;
-                const pos = ta?.selectionStart ?? content.length;
-                setPaletteTrigger({ startIdx: pos, endIdx: pos, query: "" });
-                setPaletteIdx(0);
+                setEditorView("markdown");
+                setTimeout(() => {
+                  const ta = textareaRef.current;
+                  const pos = ta?.selectionStart ?? content.length;
+                  setPaletteTrigger({ startIdx: pos, endIdx: pos, query: "" });
+                  setPaletteIdx(0);
+                }, 0);
               }}
             >
-              @ Insert Citation ({unifiedReferences.length})
+              @ Cite ({unifiedReferences.length})
             </button>
 
             <button
               type="button"
               className="btn-secondary"
-              style={{ borderColor: "#bfdbfe", color: "var(--primary)" }}
+              disabled={!activeId}
+              onClick={() => setShowSupportFinder((v) => !v)}
+            >
+              🔍 Find Source
+            </button>
+
+            <button
+              type="button"
+              className="btn-secondary"
               disabled={!activeId}
               onClick={() => setShowDraftBox((v) => !v)}
             >
-              ✨ AI Grounded Section Draft
+              ✨ Draft Section
             </button>
 
             <button
@@ -793,16 +969,76 @@ export default function ManuscriptStudio({
               disabled={!activeId || auditing}
               onClick={handleRunAudit}
             >
-              {auditing ? "Auditing Citations..." : "🛡️ Reviewer #2 Citation Audit"}
+              {auditing ? "Auditing..." : "🛡️ Reviewer #2 Audit"}
             </button>
           </div>
+
+          {activeId && !content.trim() && !showOrchestra && !showDraftBox && (
+            <div className="studio-empty-cta-card">
+              <div>
+                <strong style={{ fontSize: "0.9rem", color: "var(--text-main)" }}>
+                  Ready to turn your Study Matrix into a publication draft
+                </strong>
+                <p style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginTop: "3px" }}>
+                  Orchestrate all 6 agents from your verified matrices &amp; references, or switch to Edit Source to write with <code>@</code> citations.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ width: "auto", padding: "8px 14px", fontSize: "0.78rem", whiteSpace: "nowrap" }}
+                onClick={() => setShowOrchestra(true)}
+              >
+                🎼 Launch Orchestra →
+              </button>
+            </div>
+          )}
+
+          {showOrchestra && activeId && (
+            <PaperOrchestraPanel
+              user={user}
+              manuscriptId={activeId}
+              initialTitle={topic || title}
+              projectId={projectId || activeManuscript?.project_id || null}
+              sessionId={sessionId || activeManuscript?.session_id || null}
+              initialState={activeManuscript?.orchestra_state || null}
+              tierCounts={scopedTierCounts}
+              totalLibraryTierCounts={tierCounts}
+              exportingWord={exportingFmt === "docx"}
+              onDownloadWord={() => handleManuscriptExport("docx")}
+              onAppliedManuscript={(msObj) => {
+                if (!msObj) return;
+                setManuscripts((prev) => prev.map((m) => (m.id === msObj.id ? msObj : m)));
+                selectManuscriptIntoEditor(msObj);
+                setEditorView("preview");
+                apiRequest("/api/library?limit=1000")
+                  .then((libData) => {
+                    const nextLib = Array.isArray(libData?.items)
+                      ? libData.items
+                      : Array.isArray(libData?.papers)
+                      ? libData.papers
+                      : Array.isArray(libData)
+                      ? libData
+                      : [];
+                    if (nextLib.length > 0) setLibraryPapers(nextLib);
+                  })
+                  .catch(() => {});
+                setInfoMsg(
+                  `Orchestra updated "${msObj.title}" (${msObj.word_count || 0} words) — ready to view or download as Word (.docx).`
+                );
+              }}
+              onUserUpdated={onUserUpdated}
+              onOpenBilling={onOpenBilling}
+              onClose={() => setShowOrchestra(false)}
+            />
+          )}
 
           {/* AI Grounded Section Draft Drawer */}
           {showDraftBox && (
             <form className="info-card form-stack" onSubmit={handleDraftSection} style={{ background: "var(--bg-subtle)" }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <strong style={{ fontSize: "0.84rem" }}>AI Grounded Section Draft (Uses Only Verified Matrix &amp; Library Claims)</strong>
-                <button type="button" className="btn-remove" onClick={() => setShowDraftBox(false)}>✕</button>
+                <button type="button" className="btn-remove" aria-label="Close section draft drawer" onClick={() => setShowDraftBox(false)}>✕</button>
               </div>
               <div className="input-row-grid">
                 <input
@@ -831,81 +1067,105 @@ export default function ManuscriptStudio({
             </form>
           )}
 
-          {/* 2-Stage "Find Supporting Paper" Bar */}
-          <div className="support-finder-bar">
-            <input
-              type="text"
-              className="input-field"
-              placeholder="Highlight a sentence in the editor or paste a claim here to Find Supporting Paper..."
-              value={sentenceQuery}
-              onChange={(e) => setSentenceQuery(e.target.value)}
-            />
-            <button
-              type="button"
-              className="btn-primary"
-              style={{ width: "auto", padding: "9px 14px", whiteSpace: "nowrap", fontSize: "0.78rem" }}
-              disabled={recommending || !sentenceQuery.trim() || !activeId}
-              onClick={handleFindSupportingPaper}
-            >
-              {recommending ? "Matching..." : "Find Supporting Paper"}
-            </button>
-          </div>
+          {/* Contextual 2-Stage "Find Supporting Paper" Bar (triggered on text highlight or button click) */}
+          {(showSupportFinder || recommendations.length > 0) && (
+            <div className="support-finder-bar">
+              <input
+                type="text"
+                className="input-field"
+                aria-label="Claim or highlighted sentence to find supporting papers"
+                placeholder="Highlight any sentence below or paste a claim to Find Supporting Paper..."
+                value={sentenceQuery}
+                onChange={(e) => setSentenceQuery(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ width: "auto", padding: "9px 14px", whiteSpace: "nowrap", fontSize: "0.78rem" }}
+                disabled={recommending || !sentenceQuery.trim() || !activeId}
+                onClick={handleFindSupportingPaper}
+              >
+                {recommending ? "Matching..." : "Match Evidence"}
+              </button>
+              <button
+                type="button"
+                className="btn-remove"
+                aria-label="Hide evidence matcher"
+                onClick={() => setShowSupportFinder(false)}
+              >
+                ✕
+              </button>
+            </div>
+          )}
 
-          {/* Editor Textarea + Smart @ / /cite Floating Palette */}
-          <div className="studio-textarea-wrap">
-            <textarea
-              ref={textareaRef}
-              className="studio-textarea"
-              placeholder="Start drafting your manuscript... Type @ or /cite to autocomplete from your Matrix & 500+ Library papers, or click claims in the right pane."
-              value={content}
-              disabled={!activeId}
-              onChange={(e) => {
-                const nextVal = e.target.value;
-                setContent(nextVal);
-                dirtyRef.current = true;
-                setSaveState("dirty");
-                checkCiteTrigger(nextVal, e.target.selectionStart);
-              }}
-              onKeyDown={handleEditorKeyDown}
-              onKeyUp={handleCaptureSelection}
-              onMouseUp={handleCaptureSelection}
+          {/* Formatted Document View OR Markdown Source Editor + Smart @ Palette */}
+          {editorView === "preview" && (content || "").trim() ? (
+            <FormattedManuscriptPreview
+              title={title}
+              content={content}
+              citationStyle={citationStyle}
+              wordCount={wordCount}
+              citedRefsOrdered={citedRefsOrdered}
+              refByCiteKey={refByCiteKey}
+              citedVisualFigures={citedVisualFigures}
+              formatBibEntry={formatBibliographyEntry}
             />
+          ) : (
+            <div className="studio-textarea-wrap">
+              <textarea
+                ref={textareaRef}
+                className="studio-textarea"
+                placeholder="Start drafting your manuscript... Type @ or /cite to autocomplete from your Matrix & 500+ Library papers, or click claims in the right pane."
+                value={content}
+                disabled={!activeId}
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  setContent(nextVal);
+                  dirtyRef.current = true;
+                  setSaveState("dirty");
+                  checkCiteTrigger(nextVal, e.target.selectionStart);
+                }}
+                onKeyDown={handleEditorKeyDown}
+                onKeyUp={handleCaptureSelection}
+                onMouseUp={handleCaptureSelection}
+              />
 
-            {paletteTrigger && (
-              <div className="cite-palette-popover" role="listbox">
-                <div className="cite-palette-head">
-                  <span>Smart Citation Palette (Author, Title, Year or Matrix Claim)</span>
-                  <button type="button" className="btn-remove" onClick={() => setPaletteTrigger(null)}>✕</button>
-                </div>
-                {filteredPaletteRefs.length === 0 ? (
-                  <div style={{ padding: "10px 12px", fontSize: "0.78rem", color: "var(--text-muted)" }}>
-                    No library/matrix papers match &ldquo;{paletteTrigger.query}&rdquo;.
+              {paletteTrigger && (
+                <div className="cite-palette-popover" role="listbox">
+                  <div className="cite-palette-head">
+                    <span>Smart Citation Palette (Author, Title, Year or Matrix Claim)</span>
+                    <button type="button" className="btn-remove" aria-label="Close citation palette" onClick={() => setPaletteTrigger(null)}>✕</button>
                   </div>
-                ) : (
-                  filteredPaletteRefs.map((ref, idx) => (
-                    <button
-                      key={ref.cite_key}
-                      type="button"
-                      className={`cite-palette-item ${idx === paletteIdx ? "active" : ""}`}
-                      onClick={() => handleSelectPaletteItem(ref)}
-                    >
-                      <div style={{ display: "flex", justifyContent: "space-between", gap: "8px", alignItems: "center" }}>
-                        <strong style={{ fontSize: "0.8rem", color: "var(--text-main)", textAlign: "left" }}>
-                          {ref.title}
-                        </strong>
-                        <span className="pill-badge" style={{ fontFamily: "var(--font-mono)", fontSize: "0.68rem", flexShrink: 0 }}>
-                          @{ref.cite_key}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: "0.71rem", color: "var(--text-muted)", textAlign: "left" }}>
-                        {formatAuthorsShort(ref.authors)} ({ref.year}){ref.venue ? ` · ${ref.venue}` : ""}
-                      </div>
-                    </button>
-                  ))
-                )}
-              </div>
-            )}
-          </div>
+                  {filteredPaletteRefs.length === 0 ? (
+                    <div style={{ padding: "10px 12px", fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                      No library/matrix papers match &ldquo;{paletteTrigger.query}&rdquo;.
+                    </div>
+                  ) : (
+                    filteredPaletteRefs.map((ref, idx) => (
+                      <button
+                        key={ref.cite_key}
+                        type="button"
+                        className={`cite-palette-item ${idx === paletteIdx ? "active" : ""}`}
+                        onClick={() => handleSelectPaletteItem(ref)}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", gap: "8px", alignItems: "center" }}>
+                          <strong style={{ fontSize: "0.8rem", color: "var(--text-main)", textAlign: "left" }}>
+                            {ref.title}
+                          </strong>
+                          <span className="pill-badge" style={{ fontFamily: "var(--font-mono)", fontSize: "0.68rem", flexShrink: 0 }}>
+                            @{ref.cite_key}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: "0.71rem", color: "var(--text-muted)", textAlign: "left" }}>
+                          {formatAuthorsShort(ref.authors)} ({ref.year}){ref.venue ? ` · ${ref.venue}` : ""}
+                        </div>
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* 2-Stage "Find Supporting Paper" Recommendations */}
           {(recommendations.length > 0 || (sentenceQuery.trim() && !recommending)) && (

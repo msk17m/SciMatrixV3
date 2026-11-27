@@ -29,6 +29,7 @@ from backend.security import (
 )
 from backend.services.billing_service import get_active_subscription
 from backend.services.email_service import send_password_reset_email, send_verification_email
+from backend.services.platform_config_service import get_quota_limit
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -215,7 +216,7 @@ def register(
         email_verified=True,
         free_quick_runs_remaining=config.SIGNUP_FREE_QUICK_RUNS,
         full_review_credits=config.SIGNUP_FREE_FULL_CREDITS,
-        search_credits=config.FREE_DAILY_SEARCH_CREDITS,
+        search_credits=get_quota_limit("free_daily_search_credits", db),
         studio_credits=config.FREE_SIGNUP_STUDIO_CREDITS,
         student_verified=is_acad,
         student_id_status="verified" if is_acad else "none",

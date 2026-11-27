@@ -793,6 +793,7 @@ def format_manuscript_with_bibliography(
             "title": p["title"],
             "authors": p["authors"],
             "publication_year": p["publication_year"],
+            "venue": p["venue"],
             "doi": p["doi"],
             "formatted": formatted_str,
             "text": formatted_str,

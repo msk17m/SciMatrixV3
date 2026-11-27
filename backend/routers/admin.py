@@ -492,11 +492,19 @@ class AdminUpdatePackageRequest(BaseModel):
     custom_queries_per_session: Optional[int] = Field(default=None, ge=0, le=200)
 
 
+class AdminSiteProfileUpdate(BaseModel):
+    contact_email: Optional[str] = Field(default=None, max_length=160)
+    about_headline: Optional[str] = Field(default=None, max_length=160)
+    about_summary: Optional[str] = Field(default=None, max_length=1200)
+    contact_note: Optional[str] = Field(default=None, max_length=500)
+
+
 class AdminUpdateFeaturesRequest(BaseModel):
     feature_flags: Optional[Dict[str, bool]] = None
     quota_limits: Optional[Dict[str, int]] = None
     student_discount_percent: Optional[int] = Field(default=None, ge=0, le=90)
     announcement_banner: Optional[str] = Field(default=None, max_length=500)
+    site_profile: Optional[AdminSiteProfileUpdate] = None
 
 
 @router.get("/config")
@@ -577,6 +585,7 @@ def admin_update_features_and_limits(
             feature_flags=req.feature_flags,
             quota_limits=quotas if quotas else None,
             announcement_banner=req.announcement_banner,
+            site_profile=req.site_profile.model_dump(exclude_unset=True) if req.site_profile else None,
             admin_user_id=admin_user.id,
         )
     except ValueError as exc:

@@ -271,20 +271,10 @@ export async function downloadManuscriptExport(manuscriptId, fmt) {
 }
 
 export async function verifyStudentIdForm(formData) {
-  try {
-    return await apiRequest("/api/users/student-verify", {
-      method: "POST",
-      body: formData,
-    });
-  } catch (err) {
-    if (err instanceof ApiError && err.status === 404) {
-      return apiRequest("/api/billing/student-verify", {
-        method: "POST",
-        body: formData,
-      });
-    }
-    throw err;
-  }
+  return apiRequest("/api/users/student-verify", {
+    method: "POST",
+    body: formData,
+  });
 }
 
 export async function uploadLibraryBulkPdfs(files, projectId = null) {
@@ -459,4 +449,9 @@ export function loadRazorpayCheckoutScript() {
     document.body.appendChild(script);
   });
   return razorpayScriptPromise;
+}
+
+
+export async function fetchProjectOverview(projectId) {
+  return apiRequest(`/api/projects/${encodeURIComponent(projectId)}/overview`);
 }

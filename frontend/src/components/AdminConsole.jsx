@@ -55,6 +55,10 @@ export default function AdminConsole({ onClose, onConfigUpdated }) {
   const [quotasDraft, setQuotasDraft] = useState({});
   const [studentDiscountDraft, setStudentDiscountDraft] = useState(30);
   const [bannerDraft, setBannerDraft] = useState("");
+  const [contactEmailDraft, setContactEmailDraft] = useState("mdsqkhan@gmail.com");
+  const [aboutHeadlineDraft, setAboutHeadlineDraft] = useState("");
+  const [aboutSummaryDraft, setAboutSummaryDraft] = useState("");
+  const [contactNoteDraft, setContactNoteDraft] = useState("");
   const [savingFeatures, setSavingFeatures] = useState(false);
 
   // RapidRouter Model Routing & Token Guardrails State
@@ -120,6 +124,10 @@ export default function AdminConsole({ onClose, onConfigUpdated }) {
     setQuotasDraft(cfg?.quota_limits || {});
     setStudentDiscountDraft(cfg?.student_discount_percent ?? 30);
     setBannerDraft(cfg?.announcement_banner || "");
+    setContactEmailDraft(cfg?.site_profile?.contact_email || "mdsqkhan@gmail.com");
+    setAboutHeadlineDraft(cfg?.site_profile?.about_headline || "");
+    setAboutSummaryDraft(cfg?.site_profile?.about_summary || "");
+    setContactNoteDraft(cfg?.site_profile?.contact_note || "");
   };
 
   const syncAiRouterDrafts = (routerPayload) => {
@@ -372,10 +380,16 @@ export default function AdminConsole({ onClose, onConfigUpdated }) {
         quota_limits: cleanedQuotas,
         student_discount_percent: Number(studentDiscountDraft),
         announcement_banner: bannerDraft,
+        site_profile: {
+          contact_email: contactEmailDraft.trim(),
+          about_headline: aboutHeadlineDraft.trim(),
+          about_summary: aboutSummaryDraft.trim(),
+          contact_note: contactNoteDraft.trim(),
+        },
       });
       syncConfigDrafts(updated);
       if (onConfigUpdated) onConfigUpdated();
-      setMsg("Saved global feature flags, quotas, student discount %, and announcement banner.");
+      setMsg("Saved global feature flags, quotas, About/Contact info, student discount %, and banner.");
     } catch (err) {
       setError(err.message || "Failed to save feature flags & quotas.");
     } finally {
@@ -1426,6 +1440,57 @@ export default function AdminConsole({ onClose, onConfigUpdated }) {
                       onChange={(e) => setBannerDraft(e.target.value)}
                       maxLength={500}
                     />
+                  </div>
+
+                  <div style={{ padding: "12px", borderRadius: "10px", border: "1px solid var(--border-light)", background: "var(--bg-subtle)", display: "flex", flexDirection: "column", gap: "10px" }}>
+                    <strong style={{ fontSize: "0.86rem", color: "var(--text-main)" }}>About &amp; Contact Settings (Top Header)</strong>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "10px" }}>
+                      <div>
+                        <label className="field-label" htmlFor="admin-contact-email">Public Contact Email</label>
+                        <input
+                          id="admin-contact-email"
+                          type="email"
+                          className="input-field"
+                          value={contactEmailDraft}
+                          onChange={(e) => setContactEmailDraft(e.target.value)}
+                          placeholder="mdsqkhan@gmail.com"
+                          maxLength={160}
+                        />
+                      </div>
+                      <div>
+                        <label className="field-label" htmlFor="admin-about-headline">About Headline</label>
+                        <input
+                          id="admin-about-headline"
+                          type="text"
+                          className="input-field"
+                          value={aboutHeadlineDraft}
+                          onChange={(e) => setAboutHeadlineDraft(e.target.value)}
+                          maxLength={160}
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="field-label" htmlFor="admin-about-summary">About Description</label>
+                      <textarea
+                        id="admin-about-summary"
+                        rows={2}
+                        className="input-field"
+                        value={aboutSummaryDraft}
+                        onChange={(e) => setAboutSummaryDraft(e.target.value)}
+                        maxLength={1200}
+                      />
+                    </div>
+                    <div>
+                      <label className="field-label" htmlFor="admin-contact-note">Contact Support Note</label>
+                      <input
+                        id="admin-contact-note"
+                        type="text"
+                        className="input-field"
+                        value={contactNoteDraft}
+                        onChange={(e) => setContactNoteDraft(e.target.value)}
+                        maxLength={500}
+                      />
+                    </div>
                   </div>
 
                   <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: "10px" }}>

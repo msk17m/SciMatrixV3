@@ -64,6 +64,9 @@ def _ensure_incremental_columns(eng: Engine) -> None:
             "batch_job_json": "TEXT",
             "ai_allocations_used": "INTEGER NOT NULL DEFAULT 0",
         },
+        "manuscripts": {
+            "orchestra_state_json": "TEXT",
+        },
         "ai_usage_logs": {
             "provider_name": "VARCHAR(64)",
             "cached_tokens": "INTEGER NOT NULL DEFAULT 0",

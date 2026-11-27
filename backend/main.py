@@ -5,6 +5,8 @@ from contextlib import asynccontextmanager
 import logging
 from pathlib import Path
 import sys
+import time
+from typing import Any, Dict
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
@@ -22,7 +24,7 @@ from backend import config
 from backend.database import SessionLocal, init_db
 from backend.logging_config import configure_logging
 from backend.middleware import SecurityAndObservabilityMiddleware
-from backend.models import CANONICAL_MATRIX_COLUMNS, QUICK_MODE_ALLOWED_FIELDS
+from backend.models import CANONICAL_MATRIX_COLUMNS, QUICK_MODE_ALLOWED_FIELDS, SessionModel
 from backend.routers import (
     admin,
     analysis,
@@ -38,8 +40,14 @@ from backend.routers import (
 )
 from backend.services.billing_service import is_billing_configured
 from backend.services.gemini_service import get_ai_provider
+from backend.services.model_router_service import (
+    get_circuit_breaker_snapshot,
+    get_today_spend_usd,
+    has_rapidrouter_configured,
+)
 from backend.services.payu_service import is_payu_configured
-from backend.services.storage_service import purge_expired_session_pdfs
+from backend.services.platform_config_service import get_ai_router_settings, is_feature_enabled
+from backend.services.storage_service import get_storage, purge_expired_session_pdfs
 from backend.services.subscription_service import run_recurring_billing_cycle
 
 logger = configure_logging(config.APP_ENV)
@@ -83,6 +91,14 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     """Initializes database schema, recovers stranded jobs, and launches retention and recurring billing workers."""
     init_db()
     analysis.recover_interrupted_sessions()
+    for recovery_name, recovery_fn in (
+        ("orchestra", manuscripts.recover_interrupted_orchestra_tasks),
+        ("project_batches", projects.recover_interrupted_project_batches),
+    ):
+        try:
+            recovery_fn()
+        except Exception as exc:
+            logger.warning("Startup %s recovery skipped/failed: %s", recovery_name, exc)
     db = SessionLocal()
     try:
         purge_expired_session_pdfs(db)
@@ -122,7 +138,7 @@ app.add_middleware(
     allow_origins=config.ALLOWED_ORIGINS,
     allow_origin_regex=r"^https://(.*\.vercel\.app|(?:www\.)?scimatrix\.live)$",
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Request-Id"],
 )
 
@@ -166,26 +182,107 @@ app.include_router(admin.router)
 
 @app.get("/api/health")
 def health_check():
-    """Production liveness, database connectivity, and integration readiness probe."""
+    """Production liveness, database connectivity, storage probe, AI router health, and job diagnostics."""
     db_ok = False
+    db_latency_ms = None
+    processing_sessions_db = 0
+    maintenance_mode = False
+    ai_diag: Dict[str, Any] = {
+        "configured": get_ai_provider().is_configured(),
+        "active_engine": "unconfigured",
+        "open_circuit_breakers": 0,
+        "daily_spend_usd": 0.0,
+        "daily_spend_cap_usd": 0.0,
+        "cap_exhausted": False,
+    }
+
     db = SessionLocal()
     try:
+        t0 = time.perf_counter()
         db.execute(text("SELECT 1"))
+        db_latency_ms = round((time.perf_counter() - t0) * 1000, 2)
         db_ok = True
+
+        processing_sessions_db = (
+            db.query(SessionModel)
+            .filter(SessionModel.status == "processing")
+            .count()
+        )
+        maintenance_mode = is_feature_enabled("maintenance_mode", db)
+
+        rr_cfg = get_ai_router_settings(db=db)
+        if has_rapidrouter_configured():
+            active_engine = "rapidrouter"
+        elif (config.GEMINI_API_KEY or "").strip():
+            active_engine = "gemini"
+        elif config.get_groq_api_keys():
+            active_engine = "groq"
+        else:
+            active_engine = "unconfigured"
+
+        breakers = get_circuit_breaker_snapshot()
+        open_breakers = sum(1 for v in breakers.values() if isinstance(v, dict) and v.get("is_open"))
+        today_spend = float(get_today_spend_usd(db=db) or 0.0)
+        cap_usd = float(rr_cfg.get("daily_spend_cap_usd") or 0.0)
+        cap_exhausted = bool(cap_usd > 0 and today_spend >= cap_usd)
+        ai_diag = {
+            "configured": get_ai_provider().is_configured(),
+            "active_engine": active_engine,
+            "open_circuit_breakers": open_breakers,
+            "daily_spend_usd": round(today_spend, 4),
+            "daily_spend_cap_usd": round(cap_usd, 4),
+            "cap_exhausted": cap_exhausted,
+        }
     except Exception:
         db_ok = False
     finally:
         db.close()
 
-    return {
-        "status": "ok" if db_ok else "degraded",
+    storage_ok = False
+    storage_err = None
+    try:
+        store = get_storage()
+        if config.STORAGE_BACKEND == "local":
+            probe_key = "_health_probe.tmp"
+            store.put_bytes(probe_key, b"ok", content_type="text/plain")
+            read_back = store.get_bytes(probe_key)
+            store.delete(probe_key)
+            storage_ok = read_back == b"ok"
+        else:
+            storage_ok = True
+    except Exception as exc:
+        storage_ok = False
+        storage_err = str(exc)[:160]
+
+    active_session_tasks = sum(1 for t in analysis.ACTIVE_SESSION_TASKS.values() if not t.done())
+    active_orchestra_tasks = sum(1 for t in manuscripts.ACTIVE_ORCHESTRA_TASKS.values() if not t.done())
+    active_batch_tasks = sum(1 for t in projects.ACTIVE_PROJECT_BATCH_TASKS.values() if not t.done())
+    active_oa_tasks = sum(1 for t in projects.ACTIVE_PROJECT_OA_INGEST_TASKS.values() if not t.done())
+
+    degraded = (not db_ok) or (not storage_ok) or bool(ai_diag.get("cap_exhausted"))
+    payload = {
+        "status": "degraded" if degraded else "ok",
         "version": config.APP_VERSION,
         "environment": config.APP_ENV,
         "database_connected": db_ok,
-        "ai_configured": get_ai_provider().is_configured(),
+        "ai_configured": ai_diag["configured"],
         "billing_configured": is_billing_configured(),
         "payu_autopay_configured": is_payu_configured(),
         "google_oauth_configured": bool(config.GOOGLE_CLIENT_ID),
+        "maintenance_mode": maintenance_mode,
+        "checks": {
+            "database": {"ok": db_ok, "latency_ms": db_latency_ms},
+            "storage": {"backend": config.STORAGE_BACKEND, "ok": storage_ok, "error": storage_err},
+            "ai_engine": ai_diag,
+            "background_jobs": {
+                "active_session_tasks": active_session_tasks,
+                "active_orchestra_tasks": active_orchestra_tasks,
+                "active_project_batch_tasks": active_batch_tasks,
+                "active_oa_ingest_tasks": active_oa_tasks,
+                "db_processing_sessions": processing_sessions_db,
+            },
+            "maintenance_mode": maintenance_mode,
+        },
         "models": {
             "stage1_extraction": config.EXTRACTION_MODEL,
             "stage2_3_synthesis_hypothesis": config.SYNTHESIS_MODEL,
@@ -205,6 +302,9 @@ def health_check():
             "pro_yearly": config.PRO_YEARLY_INR,
         },
     }
+    if not db_ok:
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=payload)
+    return payload
 
 
 @app.get("/api/config/public")
@@ -253,7 +353,10 @@ def serve_spa(full_path: str, request: Request):
             return FileResponse(str(candidate))
         index_file = FRONTEND_DIST_DIR / "index.html"
         if index_file.is_file():
-            return FileResponse(str(index_file))
+            return FileResponse(
+                str(index_file),
+                headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+            )
 
     if config.APP_BASE_URL and not config.APP_BASE_URL.startswith("http://localhost"):
         clean_target = f"{config.APP_BASE_URL.rstrip('/')}/{full_path.lstrip('/')}"

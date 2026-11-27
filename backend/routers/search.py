@@ -3,6 +3,7 @@
 import json
 import re
 import uuid
+from datetime import timezone
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -13,10 +14,12 @@ from backend import config
 from backend.database import get_db
 from backend.models import (
     AIUsageLogModel,
+    AuditLogModel,
     LibraryPaperModel,
     ResearchProjectModel,
     SessionModel,
     UserModel,
+    utcnow,
 )
 from backend.routers.session import _persist_ingested_paper, get_owned_session_or_404
 from backend.security import get_client_ip, get_current_user, rate_limiter, record_audit_log
@@ -25,6 +28,7 @@ from backend.services.citation_service import generate_cite_key
 from backend.services.gemini_service import build_usage_log_entry
 from backend.services.paper_search_service import compute_citation_snowballing, federated_paper_search
 from backend.services.pdf_service import process_and_trim_pdf_bytes
+from backend.services.platform_config_service import get_quota_limit, is_feature_enabled
 from backend.services.prisma_service import normalize_prisma_stats
 from backend.services.retrieval_index_service import index_library_paper_passages
 from backend.services.url_import_service import resolve_and_fetch_oa_paper_pdf
@@ -181,6 +185,11 @@ async def search_papers(
     Enforces `search_credits` / active subscription / admin, skips credit deduction on Layer 2 cache hits,
     and updates PRISMA `records_identified` when `session_id` or `project_id` is supplied.
     """
+    if not is_feature_enabled("semantic_search_enabled", db):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Federated semantic paper search is currently disabled by administrator.",
+        )
     rate_limiter.check("search_papers", current_user.id, limit=30, window_seconds=60)
 
     session_obj: Optional[SessionModel] = None
@@ -193,8 +202,39 @@ async def search_papers(
     is_privileged = (
         current_user.role == "admin"
         or config.is_admin_bootstrap_email(current_user.email)
+        or config.is_full_access_vip_email(current_user.email)
         or (get_active_subscription(db, current_user.id) is not None)
     )
+    if not is_privileged:
+        daily_free = max(0, get_quota_limit("free_daily_search_credits", db))
+        if daily_free > 0 and (current_user.search_credits or 0) < daily_free and current_user.created_at is not None:
+            now_utc = utcnow()
+            created_utc = (
+                current_user.created_at.replace(tzinfo=timezone.utc)
+                if current_user.created_at.tzinfo is None
+                else current_user.created_at.astimezone(timezone.utc)
+            )
+            if created_utc.date() < now_utc.date():
+                today_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+                refilled_today = (
+                    db.query(AuditLogModel.id)
+                    .filter(
+                        AuditLogModel.user_id == current_user.id,
+                        AuditLogModel.action == "daily_search_credit_refill",
+                        AuditLogModel.created_at >= today_start,
+                    )
+                    .first()
+                )
+                if not refilled_today:
+                    current_user.search_credits = daily_free
+                    record_audit_log(
+                        db,
+                        action="daily_search_credit_refill",
+                        user_id=current_user.id,
+                        metadata={"daily_free_search_credits": daily_free},
+                    )
+                    db.flush()
+
     if not is_privileged and (current_user.search_credits or 0) <= 0:
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,

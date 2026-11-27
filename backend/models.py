@@ -492,6 +492,7 @@ class ManuscriptModel(Base):
     content_markdown = Column(Text, nullable=False, default="")
     cited_paper_ids_json = Column(Text, nullable=True)
     last_audit_json = Column(Text, nullable=True)
+    orchestra_state_json = Column(Text, nullable=True)
     word_count = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
@@ -917,6 +918,76 @@ class BatchPaperAssignmentItem(BaseModel):
 
 class BatchPaperAssignmentOutput(BaseModel):
     assignments: List[BatchPaperAssignmentItem]
+
+
+class OrchestraTablePlanItem(BaseModel):
+    table_id: str = "T1"
+    section_id: str = "sec_2"
+    caption: str = ""
+    columns: List[str] = Field(default_factory=list)
+    paper_cite_keys: List[str] = Field(default_factory=list)
+
+
+class OrchestraSectionPlanItem(BaseModel):
+    section_id: str
+    section_title: str
+    section_role: Literal[
+        "intro_macro",
+        "methodology",
+        "thematic_matrix",
+        "contradictions_gaps",
+        "hypothesis_framework",
+        "discussion",
+    ] = "thematic_matrix"
+    source_section_label: Optional[str] = None
+    anti_overlap_directive: str = ""
+    target_words: int = 900
+    tier1_cite_keys: List[str] = Field(default_factory=list)
+    tier2_cite_keys: List[str] = Field(default_factory=list)
+    tier3_cite_keys: List[str] = Field(default_factory=list)
+    visual_callout_hints: List[str] = Field(default_factory=list)
+
+
+class OrchestraMasterOutlineOutput(BaseModel):
+    proposed_title: str
+    paper_genre: str = "hypothesis_research"
+    narrative_arc: str = ""
+    sections: List[OrchestraSectionPlanItem] = Field(default_factory=list)
+    table_plans: List[OrchestraTablePlanItem] = Field(default_factory=list)
+
+
+class OrchestraSectionDraftOutput(BaseModel):
+    section_id: str = ""
+    section_title: str
+    draft_markdown: str
+    rolling_summary: str = ""
+    used_cite_keys: List[str] = Field(default_factory=list)
+
+
+class OrchestraComparativeTableOutput(BaseModel):
+    table_id: str = "T1"
+    caption: str = ""
+    markdown_table: str
+    used_cite_keys: List[str] = Field(default_factory=list)
+
+
+class OrchestraParagraphPatchItem(BaseModel):
+    original_excerpt: str
+    patched_excerpt: str
+    reason: str = ""
+
+
+class OrchestraSurgicalPatchOutput(BaseModel):
+    integrity_score: int = Field(default=92, ge=0, le=100)
+    reviewer_summary: str = ""
+    patches: List[OrchestraParagraphPatchItem] = Field(default_factory=list)
+
+
+class OrchestraAbstractConclusionOutput(BaseModel):
+    abstract_markdown: str
+    keywords: List[str] = Field(default_factory=list)
+    conclusion_markdown: str
+    used_cite_keys: List[str] = Field(default_factory=list)
 
 
 class PlatformConfigModel(Base):

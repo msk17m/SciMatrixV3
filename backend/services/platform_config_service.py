@@ -27,6 +27,7 @@ DEFAULT_FEATURE_FLAGS: Dict[str, bool] = {
     "semantic_search_enabled": True,
     "custom_fact_columns_enabled": True,
     "manuscript_studio_enabled": True,
+    "paper_orchestra_enabled": True,
     "reviewer_audit_enabled": True,
     "student_discount_enabled": True,
     "abstract_fallback_default": False,
@@ -40,6 +41,9 @@ DEFAULT_QUOTA_LIMITS: Dict[str, int] = {
     "max_sections_per_project": 12,
     "free_ai_allocations_per_project": 1,
     "reallocation_studio_credit_cost": 1,
+    "orchestra_plan_studio_credits": 2,
+    "orchestra_draft_studio_credits": 3,
+    "orchestra_full_studio_credits": 5,
     "default_full_custom_queries": config.DEFAULT_FULL_CUSTOM_QUERIES,
     "default_quick_custom_queries": config.DEFAULT_QUICK_CUSTOM_QUERIES,
     "free_daily_search_credits": config.FREE_DAILY_SEARCH_CREDITS,
@@ -51,7 +55,21 @@ _CONFIG_KEY_PRICING = "pricing_overrides"
 _CONFIG_KEY_FEATURES = "feature_flags"
 _CONFIG_KEY_QUOTAS = "quota_limits"
 _CONFIG_KEY_BANNER = "announcement_banner"
+_CONFIG_KEY_SITE_PROFILE = "site_profile"
 _CONFIG_KEY_AI_ROUTER = "ai_router_config"
+
+DEFAULT_SITE_PROFILE: Dict[str, str] = {
+    "contact_email": "mdsqkhan@gmail.com",
+    "about_headline": "Zero-Hallucination Academic Research Studio",
+    "about_summary": (
+        "SciMatrix turns research PDFs, DOIs, and literature links into structured, page-quoted "
+        "comparison matrices, multi-section thesis projects, and verifiable Word (.docx) manuscripts — "
+        "built to be clear for both seasoned researchers and first-time readers."
+    ),
+    "contact_note": (
+        "Questions, feedback, institutional plans, or bug reports — reach out directly by email."
+    ),
+}
 
 VALID_AI_PRESETS = ("economy", "balanced", "glm_deepseek_hybrid", "premium")
 
@@ -100,6 +118,7 @@ def _load_raw_overrides(db: Session) -> Dict[str, Any]:
         "feature_flags": _safe_json_loads(mapped.get(_CONFIG_KEY_FEATURES), {}) or {},
         "quota_limits": _safe_json_loads(mapped.get(_CONFIG_KEY_QUOTAS), {}) or {},
         "announcement_banner": str(_safe_json_loads(mapped.get(_CONFIG_KEY_BANNER), "") or ""),
+        "site_profile": _safe_json_loads(mapped.get(_CONFIG_KEY_SITE_PROFILE), {}) or {},
     }
 
 
@@ -136,6 +155,7 @@ def get_platform_settings(db: Optional[Session] = None) -> Dict[str, Any]:
             "feature_flags": {},
             "quota_limits": {},
             "announcement_banner": "",
+            "site_profile": {},
         }
     finally:
         if own_db:
@@ -154,11 +174,17 @@ def get_platform_settings(db: Optional[Session] = None) -> Dict[str, Any]:
             except (TypeError, ValueError):
                 pass
 
+    site_profile = dict(DEFAULT_SITE_PROFILE)
+    for k, v in (raw.get("site_profile") or {}).items():
+        if k in site_profile and isinstance(v, str) and v.strip():
+            site_profile[k] = v.strip()
+
     merged = {
         "pricing_overrides": raw.get("pricing_overrides") or {},
         "feature_flags": flags,
         "quota_limits": quotas,
         "announcement_banner": str(raw.get("announcement_banner") or "").strip(),
+        "site_profile": site_profile,
     }
 
     if use_cache:
@@ -314,6 +340,7 @@ def get_effective_catalog(db: Optional[Session] = None, include_disabled: bool =
         "feature_flags": flags,
         "quota_limits": quotas,
         "announcement_banner": settings["announcement_banner"],
+        "site_profile": settings["site_profile"],
     }
 
 
@@ -377,9 +404,10 @@ def update_platform_features_and_limits(
     feature_flags: Optional[Dict[str, bool]] = None,
     quota_limits: Optional[Dict[str, int]] = None,
     announcement_banner: Optional[str] = None,
+    site_profile: Optional[Dict[str, str]] = None,
     admin_user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Persists validated admin edits to global feature flags, limits, and announcement banner."""
+    """Persists validated admin edits to global feature flags, limits, announcement banner, and site profile."""
     settings = get_platform_settings(db)
 
     if feature_flags is not None:
@@ -397,6 +425,9 @@ def update_platform_features_and_limits(
             "max_sections_per_project": (1, 30),
             "free_ai_allocations_per_project": (0, 20),
             "reallocation_studio_credit_cost": (0, 20),
+            "orchestra_plan_studio_credits": (1, 50),
+            "orchestra_draft_studio_credits": (1, 50),
+            "orchestra_full_studio_credits": (1, 50),
             "default_full_custom_queries": (0, 50),
             "default_quick_custom_queries": (0, 20),
             "free_daily_search_credits": (0, 500),
@@ -414,6 +445,27 @@ def update_platform_features_and_limits(
 
     if announcement_banner is not None:
         _upsert_config_row(db, _CONFIG_KEY_BANNER, str(announcement_banner).strip()[:500], admin_user_id)
+
+    if site_profile is not None:
+        import re as _re
+
+        merged_profile = dict(settings["site_profile"])
+        max_lens = {
+            "contact_email": 160,
+            "about_headline": 160,
+            "about_summary": 1200,
+            "contact_note": 500,
+        }
+        for k, max_len in max_lens.items():
+            if k in site_profile and site_profile[k] is not None:
+                cleaned = str(site_profile[k]).strip()[:max_len]
+                if k == "contact_email":
+                    if cleaned and not _re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", cleaned):
+                        raise ValueError("Please provide a valid contact email address.")
+                    merged_profile[k] = cleaned or DEFAULT_SITE_PROFILE["contact_email"]
+                else:
+                    merged_profile[k] = cleaned or DEFAULT_SITE_PROFILE[k]
+        _upsert_config_row(db, _CONFIG_KEY_SITE_PROFILE, merged_profile, admin_user_id)
 
     db.flush()
     invalidate_platform_config_cache()
@@ -620,7 +672,13 @@ def reset_platform_config(db: Session, admin_user_id: Optional[str] = None) -> D
     """Clears all dynamic admin overrides back to factory defaults."""
     db.query(PlatformConfigModel).filter(
         PlatformConfigModel.key.in_(
-            [_CONFIG_KEY_PRICING, _CONFIG_KEY_FEATURES, _CONFIG_KEY_QUOTAS, _CONFIG_KEY_BANNER]
+            [
+                _CONFIG_KEY_PRICING,
+                _CONFIG_KEY_FEATURES,
+                _CONFIG_KEY_QUOTAS,
+                _CONFIG_KEY_BANNER,
+                _CONFIG_KEY_SITE_PROFILE,
+            ]
         )
     ).delete(synchronize_session=False)
     db.flush()

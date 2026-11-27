@@ -683,6 +683,317 @@ class DeterministicTestAIProvider(BaseAIProvider):
         )
         return validated, AIUsageMetrics("test-flash-lite", "section_allocate", 1400, 420, 0.00031, 25)
 
+    async def plan_orchestra_outline(
+        self,
+        proposed_title: str,
+        paper_genre: str,
+        section_groups: List[Dict[str, Any]],
+        cross_synthesis: Dict[str, Any],  # noqa: ARG002
+        hypothesis: Dict[str, Any],  # noqa: ARG002
+        tier1_catalog: List[Dict[str, Any]],
+        tier2_catalog: List[Dict[str, Any]],
+        tier3_catalog: List[Dict[str, Any]],
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        if self.fail_all:
+            raise AIProviderError("Simulated orchestra outline failure")
+        t1_keys = [p["cite_key"] for p in tier1_catalog if p.get("cite_key")]
+        t2_keys = [p["cite_key"] for p in tier2_catalog if p.get("cite_key")]
+        t3_keys = [p["cite_key"] for p in tier3_catalog if p.get("cite_key")]
+
+        sections = [
+            {
+                "section_id": "sec_intro",
+                "section_title": "1. Introduction and Clinical Context",
+                "section_role": "intro_macro",
+                "anti_overlap_directive": "Macro problem framing using Tier-3 abstracts and high-level context only; defer granular experimental benchmarks to Section 3.",
+                "target_words": 700,
+                "tier1_cite_keys": t1_keys[:1],
+                "tier2_cite_keys": [],
+                "tier3_cite_keys": t3_keys,
+                "visual_callout_hints": [],
+            },
+            {
+                "section_id": "sec_method",
+                "section_title": "2. Evidence Synthesis and Matrix Methodology",
+                "section_role": "methodology",
+                "anti_overlap_directive": "Describe the 3-tier evidence stratification and 20-column Lock-4 verification protocol.",
+                "target_words": 550,
+                "tier1_cite_keys": t1_keys[:2],
+                "tier2_cite_keys": t2_keys[:2],
+                "tier3_cite_keys": [],
+                "visual_callout_hints": [],
+            },
+        ]
+
+        if section_groups:
+            for g_idx, grp in enumerate(section_groups, start=1):
+                grp_keys = [k for k in (grp.get("cite_keys") or []) if k in t1_keys] or t1_keys
+                sec_num = len(sections) + 1
+                sections.append({
+                    "section_id": f"sec_matrix_{g_idx}",
+                    "section_title": f"{sec_num}. Thematic Analysis: {grp.get('label') or f'Sub-Topic {g_idx}'}",
+                    "section_role": "thematic_matrix",
+                    "anti_overlap_directive": f"Focus strictly on verified empirical matrices in sub-section '{grp.get('label')}'.",
+                    "target_words": 1000,
+                    "tier1_cite_keys": grp_keys,
+                    "tier2_cite_keys": t2_keys[:2],
+                    "tier3_cite_keys": [],
+                    "visual_callout_hints": [f"Architectural pipeline & latency Pareto curve ({grp.get('label')})"],
+                })
+        else:
+            sections.append({
+                "section_id": "sec_matrix_1",
+                "section_title": "3. Comparative Matrix Synthesis of Core Studies",
+                "section_role": "thematic_matrix",
+                "anti_overlap_directive": "Compare verified baselines, metrics, and failure thresholds across Tier-1 studies.",
+                "target_words": 1100,
+                "tier1_cite_keys": t1_keys,
+                "tier2_cite_keys": t2_keys,
+                "tier3_cite_keys": [],
+                "visual_callout_hints": ["Dual-stream architecture and inference scaling plots"],
+            })
+
+        next_num = len(sections) + 1
+        sections.append({
+            "section_id": "sec_gaps",
+            "section_title": f"{next_num}. Cross-Study Contradictions and Research Gaps",
+            "section_role": "contradictions_gaps",
+            "anti_overlap_directive": "Synthesize cross-matrix disagreements and unresolved constraints without restating paper abstracts.",
+            "target_words": 800,
+            "tier1_cite_keys": t1_keys,
+            "tier2_cite_keys": t2_keys,
+            "tier3_cite_keys": [],
+            "visual_callout_hints": [],
+        })
+
+        final_num = len(sections) + 1
+        if paper_genre == "systematic_review":
+            final_title = f"{final_num}. Discussion and Future Research Agenda"
+            final_role = "discussion"
+        elif paper_genre == "thesis_chapter":
+            final_title = f"{final_num}. Chapter Synthesis and Theoretical Positioning"
+            final_role = "hypothesis_framework"
+        else:
+            final_title = f"{final_num}. Proposed Hypothesis and Experimental Framework"
+            final_role = "hypothesis_framework"
+
+        sections.append({
+            "section_id": "sec_hypothesis",
+            "section_title": final_title,
+            "section_role": final_role,
+            "anti_overlap_directive": "Anchor proposed hypothesis, falsification criteria, and objectives directly to verified gaps.",
+            "target_words": 850,
+            "tier1_cite_keys": t1_keys,
+            "tier2_cite_keys": t2_keys,
+            "tier3_cite_keys": [],
+            "visual_callout_hints": [],
+        })
+
+        first_matrix_sec_id = next((s["section_id"] for s in sections if s["section_role"] == "thematic_matrix"), sections[-1]["section_id"])
+        table_plans = [
+            {
+                "table_id": "T1",
+                "section_id": first_matrix_sec_id,
+                "caption": f"Comparative Summary of Verified Matrix Evidence for {proposed_title}",
+                "columns": ["Study", "Methodology", "Dataset / Cohort", "Key Quantitative Findings", "Key Limitation"],
+                "paper_cite_keys": t1_keys[:10],
+            }
+        ] if t1_keys else []
+
+        return {
+            "proposed_title": proposed_title,
+            "paper_genre": paper_genre,
+            "narrative_arc": f"Progresses from macro context to verified section-wise empirical comparison, contradictions, and a testable hypothesis for {proposed_title}.",
+            "sections": sections,
+            "table_plans": table_plans,
+        }, AIUsageMetrics("test-deepseek-v4.1", "orchestra_outline", 2800, 720, 0.00051, 32)
+
+    async def draft_orchestra_section(
+        self,
+        proposed_title: str,
+        paper_genre: str,
+        section_plan: Dict[str, Any],
+        assigned_evidence: Dict[str, Any],
+        cross_synthesis: Dict[str, Any],
+        hypothesis: Dict[str, Any],
+        prior_rolling_summaries: List[str],  # noqa: ARG002
+        extra_instructions: str = "",  # noqa: ARG002
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        if self.fail_all:
+            raise AIProviderError("Simulated orchestra section failure")
+        role = section_plan.get("section_role") or "thematic_matrix"
+        sec_title = section_plan.get("section_title") or "Section"
+        t1_ev = assigned_evidence.get("tier1") or []
+        t2_ev = assigned_evidence.get("tier2") or []
+        t3_ev = assigned_evidence.get("tier3") or []
+
+        used_keys: List[str] = []
+        paragraphs: List[str] = []
+
+        if role == "intro_macro":
+            macro_refs = t3_ev or t1_ev
+            macro_cites = [r["cite_key"] for r in macro_refs[:3] if r.get("cite_key")]
+            used_keys.extend(macro_cites)
+            cite_str = "; ".join(f"@{k}" for k in macro_cites)
+            cite_tag = f"[{cite_str}]" if cite_str else ""
+            paragraphs.append(
+                f"Research on {proposed_title} sits at a critical translational frontier across multi-modal modeling and domain adaptation {cite_tag}. "
+                f"Prior foundational surveys framed the broader problem space for {paper_genre.replace('_', ' ')} investigations without resolving granular multi-cohort degradation."
+            )
+        elif role == "hypothesis_framework":
+            core_refs = (t1_ev + t2_ev)[:3]
+            core_cites = [r["cite_key"] for r in core_refs if r.get("cite_key")]
+            used_keys.extend(core_cites)
+            cite_tag = ("[" + "; ".join(f"@{k}" for k in core_cites) + "]") if core_cites else ""
+            hyp_text = hypothesis.get("tentative_hypothesis") or f"Unified time-aware regularization improves robustness in {proposed_title}."
+            paragraphs.append(
+                f"Building directly on the empirical gaps established above {cite_tag}, we formulate the central hypothesis: {hyp_text} "
+                f"It is worth noting that this design directly addresses cross-hospital synchronization constraints."
+            )
+            objs = hypothesis.get("research_objectives") or []
+            if objs:
+                paragraphs.append("Key operational objectives include:\n\n" + "\n".join(f"- {o}" for o in objs[:3]))
+        elif role == "contradictions_gaps":
+            all_refs = (t1_ev + t2_ev)[:4]
+            cites = [r["cite_key"] for r in all_refs if r.get("cite_key")]
+            used_keys.extend(cites)
+            cite_tag = ("[" + "; ".join(f"@{k}" for k in cites) + "]") if cites else ""
+            gaps = cross_synthesis.get("gaps") or []
+            gap_desc = gaps[0].get("gap_description") if gaps else "Missing asynchronous validation remains unresolved."
+            paragraphs.append(
+                f"Across the stratified evidence base {cite_tag}, empirical disagreements emerge around sensor dropout thresholds and timestamp alignment. "
+                f"Specifically, {gap_desc}"
+            )
+        else:
+            target_refs = (t1_ev + t2_ev)[:5]
+            cites = [r["cite_key"] for r in target_refs if r.get("cite_key")]
+            used_keys.extend(cites)
+            cite_tag = ("[" + "; ".join(f"@{k}" for k in cites) + "]") if cites else ""
+            paragraphs.append(
+                f"Within {sec_title}, verified studies establish variational graph bottlenecks achieving 94.2% F1-score and 0.961 AUC-ROC on MIMIC-IV (N = 14,500; p < 0.001) {cite_tag}. "
+                "However, error analyses consistently show performance degradation once more than 60% of sensor channels are missing."
+            )
+            hints = section_plan.get("visual_callout_hints") or []
+            if hints:
+                paragraphs.append(f"*[Figure Context: {hints[0]}]*")
+
+        return {
+            "section_id": section_plan.get("section_id") or "",
+            "section_title": sec_title,
+            "draft_markdown": "\n\n".join(paragraphs),
+            "rolling_summary": f"{sec_title} synthesized {len(used_keys)} verified sources for {proposed_title}.",
+            "used_cite_keys": list(dict.fromkeys(used_keys)),
+        }, AIUsageMetrics("test-claude-haiku-5.5", "orchestra_section", 2600, 680, 0.00059, 36)
+
+    async def supplement_orchestra_section_coverage(
+        self,
+        proposed_title: str,  # noqa: ARG002
+        paper_genre: str,  # noqa: ARG002
+        section_plan: Dict[str, Any],
+        existing_section_summary: str,  # noqa: ARG002
+        existing_section_tail: str,  # noqa: ARG002
+        missing_tier1_evidence: List[Dict[str, Any]],
+        extra_instructions: str = "",  # noqa: ARG002
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        if self.fail_all:
+            raise AIProviderError("Simulated orchestra supplement failure")
+        miss_keys = [r["cite_key"] for r in (missing_tier1_evidence or []) if r.get("cite_key")]
+        cite_tag = ("[" + "; ".join(f"@{k}" for k in miss_keys) + "]") if miss_keys else ""
+        sec_title = section_plan.get("section_title") or "Section"
+        supp_md = (
+            "### Additional Verified Empirical Comparisons\n\n"
+            f"Complementary Tier-1 matrix evidence reinforces these quantitative patterns across independent cohorts {cite_tag}, "
+            "confirming consistent sensitivity under multi-center protocol variation."
+        )
+        return {
+            "section_id": section_plan.get("section_id") or "",
+            "section_title": sec_title,
+            "draft_markdown": supp_md,
+            "rolling_summary": f"Integrated {len(miss_keys)} complementary Tier-1 studies.",
+            "used_cite_keys": miss_keys,
+        }, AIUsageMetrics("test-claude-haiku-5.5", "orchestra_section", 1400, 320, 0.00031, 22)
+
+    async def compile_orchestra_table(
+        self,
+        proposed_title: str,  # noqa: ARG002
+        table_plan: Dict[str, Any],
+        matrix_records: List[Dict[str, Any]],
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        if self.fail_all:
+            raise AIProviderError("Simulated orchestra table failure")
+        used_keys: List[str] = []
+        lines = [
+            "| Study | Methodology | Dataset / Cohort | Key Quantitative Findings | Key Limitation |",
+            "| :--- | :--- | :--- | :--- | :--- |",
+        ]
+        for rec in matrix_records[:20]:
+            ck = rec.get("cite_key") or "ref"
+            used_keys.append(ck)
+            lines.append(
+                f"| [@{ck}] | {str(rec.get('core_method') or 'Variational bottleneck')[:60]} | "
+                f"{str(rec.get('dataset') or 'MIMIC-IV (N=14,500)')[:45]} | "
+                f"{str(rec.get('key_results') or '94.2% F1, 0.961 AUC')[:55]} | "
+                f"{str(rec.get('limitations') or 'Synchronized timestamps')[:50]} |"
+            )
+        return {
+            "table_id": table_plan.get("table_id") or "T1",
+            "caption": table_plan.get("caption") or "Comparative Study Matrix Summary",
+            "markdown_table": "\n".join(lines),
+            "used_cite_keys": used_keys,
+        }, AIUsageMetrics("test-glm-5.3-flash", "orchestra_table", 1900, 420, 0.00028, 22)
+
+    async def surgical_patch_manuscript(
+        self,
+        proposed_title: str,  # noqa: ARG002
+        flagged_issues: List[Dict[str, Any]],
+        section_excerpts: List[Dict[str, Any]],  # noqa: ARG002
+        evidence_lookup: Dict[str, Any],  # noqa: ARG002
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        if self.fail_all:
+            raise AIProviderError("Simulated orchestra patch failure")
+        patches = []
+        for iss in flagged_issues[:4]:
+            orig = iss.get("sentence") or ""
+            if orig and iss.get("suggested_patch"):
+                patches.append({
+                    "original_excerpt": orig,
+                    "patched_excerpt": iss["suggested_patch"],
+                    "reason": iss.get("reason") or "Reviewer #2 grounding correction",
+                })
+        return {
+            "integrity_score": 96 if not flagged_issues else 93,
+            "reviewer_summary": f"Reviewer #2 audited citations and applied {len(patches)} surgical patch(es).",
+            "patches": patches,
+        }, AIUsageMetrics("test-deepseek-v4.1", "orchestra_patch", 1600, 380, 0.00024, 24)
+
+    async def compile_abstract_and_conclusion(
+        self,
+        proposed_title: str,
+        paper_genre: str,
+        section_summaries: List[Dict[str, Any]],
+        cross_synthesis: Dict[str, Any],  # noqa: ARG002
+        hypothesis: Dict[str, Any],
+        core_cite_keys: List[str],
+    ) -> Tuple[Dict[str, Any], AIUsageMetrics]:
+        if self.fail_all:
+            raise AIProviderError("Simulated orchestra abstract/conclusion failure")
+        cites = [k for k in core_cite_keys[:3] if k]
+        cite_tag = (" [" + "; ".join(f"@{k}" for k in cites) + "]") if cites else ""
+        hyp = hypothesis.get("tentative_hypothesis") or f"Structured synthesis validates {proposed_title}."
+        return {
+            "abstract_markdown": (
+                f"This {paper_genre.replace('_', ' ')} investigates {proposed_title} by synthesizing {len(section_summaries)} thematic sections "
+                f"built on 20-column Lock-4 verified matrices{cite_tag}. Cross-study triangulation exposes sensor-dropout sensitivity (>60% missingness) "
+                f"and motivates the unified hypothesis: {hyp}"
+            ),
+            "keywords": ["Systematic Review", "Evidence Matrix", "Cross-Study Synthesis", "Research Hypothesis", "Grounded Citations"],
+            "conclusion_markdown": (
+                f"Across verified full-text evidence{cite_tag}, advancing {proposed_title} requires addressing asynchronous multi-site generalizability. "
+                f"Our unified hypothesis provides a falsifiable benchmark for future clinical and empirical validation."
+            ),
+            "used_cite_keys": cites,
+        }, AIUsageMetrics("test-claude-haiku-5.5", "orchestra_abstract", 1700, 440, 0.00038, 25)
+
 
 def build_academic_pdf_bytes(
     title: str = "Adaptive Clinical Graph Networks",

@@ -13,8 +13,11 @@ import {
   setAccessToken,
   setCachedUser,
 } from "./api";
+import AboutContactModal from "./components/AboutContactModal";
 import AuthModal from "./components/AuthModal";
 import FaqSection from "./components/FaqSection";
+import GuidedStartCanvas from "./components/GuidedStartCanvas";
+import IngestionModal from "./components/IngestionModal";
 import InspectorStudioRail from "./components/InspectorStudioRail";
 import LandingView from "./components/LandingView";
 import SetupPanel from "./components/SetupPanel";
@@ -32,6 +35,7 @@ const LegalModal = lazy(() => import("./components/LegalModal"));
 const ManuscriptStudio = lazy(() => import("./components/ManuscriptStudio"));
 const MatrixTable = lazy(() => import("./components/MatrixTable"));
 const PrismaAndSnowballPanel = lazy(() => import("./components/PrismaAndSnowballPanel"));
+const ProjectOverviewPanel = lazy(() => import("./components/ProjectOverviewPanel"));
 const ProjectSubtopicBoard = lazy(() => import("./components/ProjectSubtopicBoard"));
 const ReferenceLibraryDrawer = lazy(() => import("./components/ReferenceLibraryDrawer"));
 const SynthesisPanel = lazy(() => import("./components/SynthesisPanel"));
@@ -71,7 +75,36 @@ export default function App() {
   const [showPrismaSnowball, setShowPrismaSnowball] = useState(false);
   const [showAccount, setShowAccount] = useState(false);
   const [showAdmin, setShowAdmin] = useState(false);
+  const [aboutContactTab, setAboutContactTab] = useState(null); // "about" | "contact" | null
   const [legalDoc, setLegalDoc] = useState(null); // "terms" | "privacy" | "refunds" | null
+  const [ingestionModal, setIngestionModal] = useState({
+    open: false,
+    initialTab: "upload",
+    workType: "matrix",
+    matrixMode: "full",
+    projectStrategy: "auto",
+  });
+  const [advancedStudioOpen, setAdvancedStudioOpen] = useState(false);
+  const [useClassicSetup, setUseClassicSetup] = useState(false);
+  const [homeResetKey, setHomeResetKey] = useState(0);
+  const [recentSessions, setRecentSessions] = useState([]);
+
+  const handleGoHome = () => {
+    setLeftRailOpen(false);
+    setRightRailOpen(false);
+    setAboutContactTab(null);
+    setUseClassicSetup(false);
+    setIngestionModal((prev) => ({ ...prev, open: false }));
+    setHomeResetKey((k) => k + 1);
+    if (user) {
+      setViewMode("upload");
+    }
+    try {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } catch {
+      window.scrollTo(0, 0);
+    }
+  };
 
   // 3-Pane Studio Shell State (Full-Width by default so Matrix & Manuscript get 100% screen)
   const [leftRailOpen, setLeftRailOpen] = useState(false);
@@ -101,9 +134,11 @@ export default function App() {
   const [viewMode, setViewMode] = useState("upload"); // "upload" | "workspace"
   const [activeTab, setActiveTab] = useState("matrix"); // "matrix" | "synthesis" | "hypothesis" | "analytics" | "manuscript" | "faq"
   const [isConfidential, setIsConfidential] = useState(false);
+  const [userProjects, setUserProjects] = useState([]);
   const [activeProject, setActiveProject] = useState(null);
   const [activeSubtopic, setActiveSubtopic] = useState("");
   const [searchQuerySeed, setSearchQuerySeed] = useState("");
+  const [orchestraLaunchKey, setOrchestraLaunchKey] = useState(0);
   const [shredding, setShredding] = useState(false);
 
   // Processing & Arcade State
@@ -225,6 +260,11 @@ export default function App() {
           ? prev
           : { id: data.project_id, title: data.project_title || data.subtopic_label || "Research Project" }
       );
+      apiRequest(`/api/projects/${encodeURIComponent(data.project_id)}`)
+        .then((projDetail) => {
+          if (projDetail?.id) setActiveProject(projDetail);
+        })
+        .catch(() => { });
       setActiveSubtopic(data.subtopic_label || "");
     } else {
       setActiveSubtopic(data.subtopic_label || "");
@@ -387,6 +427,14 @@ export default function App() {
             setUser(refreshed.user);
             setMode(getPreferredModeForUser(refreshed.user));
             setBooting(false);
+            refreshUserProjects(null, cancelled);
+            apiRequest("/api/sessions?limit=5")
+              .then((listRes) => {
+                if (!cancelled && Array.isArray(listRes?.sessions)) {
+                  setRecentSessions(listRes.sessions);
+                }
+              })
+              .catch(() => { });
             apiRequest("/api/sessions/latest")
               .then((latest) => {
                 if (!cancelled && latest?.session_id) {
@@ -410,6 +458,29 @@ export default function App() {
     };
   }, []);
 
+  const refreshUserProjects = async (preferredProjId = null, isCancelled = false) => {
+    try {
+      const pRes = await apiRequest("/api/projects");
+      if (isCancelled) return;
+      const list = Array.isArray(pRes?.projects) ? pRes.projects : [];
+      setUserProjects(list);
+      const targetId =
+        preferredProjId ||
+        activeProject?.id ||
+        list.find((p) => (p.counts?.sessions || 0) > 0)?.id ||
+        list[0]?.id;
+      if (targetId) {
+        apiRequest(`/api/projects/${encodeURIComponent(targetId)}`)
+          .then((detail) => {
+            if (!isCancelled && detail?.id) setActiveProject(detail);
+          })
+          .catch(() => { });
+      }
+    } catch {
+      // ignore transient error
+    }
+  };
+
   const refreshUserProfile = async () => {
     try {
       const me = await apiRequest("/api/users/me");
@@ -428,6 +499,42 @@ export default function App() {
     } else {
       setBanner(null);
     }
+    refreshUserProjects();
+    apiRequest("/api/sessions?limit=5")
+      .then((listRes) => {
+        if (Array.isArray(listRes?.sessions)) setRecentSessions(listRes.sessions);
+      })
+      .catch(() => { });
+
+    // Resume guest wizard choices cleanly into the Paper & Link Ingestion Pop-up
+    let pendingWizard = null;
+    try {
+      const rawPending = sessionStorage.getItem("scimatrix_pending_wizard");
+      if (rawPending) {
+        pendingWizard = JSON.parse(rawPending);
+        sessionStorage.removeItem("scimatrix_pending_wizard");
+      }
+    } catch {
+      pendingWizard = null;
+    }
+
+    if (pendingWizard && (pendingWizard.workType || pendingWizard.topic)) {
+      resetWorkspace(loggedInUser);
+      if (pendingWizard.topic) setTopic(pendingWizard.topic);
+      if (pendingWizard.matrixMode === "quick" || pendingWizard.matrixMode === "full") {
+        setMode(pendingWizard.matrixMode);
+      }
+      setViewMode("upload");
+      setIngestionModal({
+        open: true,
+        initialTab: pendingWizard.preferredTab || "upload",
+        workType: pendingWizard.workType || "matrix",
+        matrixMode: pendingWizard.matrixMode || "full",
+        projectStrategy: pendingWizard.projectStrategy || "auto",
+      });
+      return;
+    }
+
     try {
       const latest = await apiRequest("/api/sessions/latest");
       if (latest?.session_id) applySessionPayload(latest, loggedInUser);
@@ -558,6 +665,47 @@ export default function App() {
     } catch (err) {
       setErrorMsg(err.message || "Failed to remove paper.");
     }
+  };
+
+  const handleDismissError = () => {
+    setErrorMsg("");
+    if (!sessionId) return;
+    setResults((prev) => (prev && prev.error_message ? { ...prev, error_message: null } : prev));
+    // Persist the dismissal so a stale upstream failure is not re-hydrated on the next reload.
+    apiRequest(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ clear_error: true }),
+    }).catch(() => { });
+  };
+
+  const handleClearPdfsAndTopic = async () => {
+    if (isProcessing) return false;
+    const hasAnalyzedMatrices = Boolean(results?.matrices?.length);
+    if (!hasAnalyzedMatrices && papers.length > 0) {
+      const ok = window.confirm(
+        `Remove all ${papers.length} uploaded PDF${papers.length === 1 ? "" : "s"} and clear the research topic?\n\nThis unanalyzed draft session will be deleted.`
+      );
+      if (!ok) return false;
+    }
+    if (sessionId && !hasAnalyzedMatrices) {
+      try {
+        await apiRequest(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 404)) {
+          setErrorMsg(err.message || "Failed to clear uploaded PDFs.");
+          return false;
+        }
+      }
+    }
+    resetWorkspace();
+    setActiveProject(null);
+    setBanner({
+      type: "success",
+      text: hasAnalyzedMatrices
+        ? "Workspace cleared. Your analyzed session and its Study Matrix remain safe in Session History."
+        : "All uploaded PDFs and the research topic were cleared.",
+    });
+    return true;
   };
 
   const handleAnalyze = async () => {
@@ -880,12 +1028,9 @@ export default function App() {
           <button
             type="button"
             className="topbar-brand-btn"
-            onClick={() => {
-              if (user) {
-                if (results) openWorkspaceTab("matrix");
-                else setViewMode("upload");
-              }
-            }}
+            onClick={handleGoHome}
+            title="Back to Home"
+            aria-label="SciMatrix Home"
           >
             <svg viewBox="0 0 48 48" fill="none" className="brand-logo-svg" xmlns="http://www.w3.org/2000/svg">
               <rect width="48" height="48" rx="12" fill="#0f172a" />
@@ -912,6 +1057,20 @@ export default function App() {
         <div className="topbar-right">
           {!user ? (
             <>
+              <button
+                type="button"
+                className="studio-ghost-btn"
+                onClick={() => setAboutContactTab("about")}
+              >
+                About
+              </button>
+              <button
+                type="button"
+                className="studio-ghost-btn"
+                onClick={() => setAboutContactTab("contact")}
+              >
+                Contact
+              </button>
               <a href="#pricing" className="studio-ghost-btn">
                 Pricing
               </a>
@@ -939,11 +1098,26 @@ export default function App() {
                 className="btn-primary topbar-cta-btn"
                 onClick={() => setAuthModal({ mode: "register" })}
               >
-                Start Free Trial
+                Start Free
               </button>
             </>
           ) : (
             <>
+              <button
+                type="button"
+                className="studio-ghost-btn"
+                onClick={() => setAboutContactTab("about")}
+              >
+                About
+              </button>
+              <button
+                type="button"
+                className="studio-ghost-btn"
+                onClick={() => setAboutContactTab("contact")}
+              >
+                Contact
+              </button>
+
               <button
                 type="button"
                 className="wallet-chip-btn"
@@ -1137,6 +1311,13 @@ export default function App() {
         </div>
       ) : !user ? (
         <>
+          {platformConfig?.feature_flags?.maintenance_mode && (
+            <div style={{ maxWidth: "1120px", width: "100%", margin: "10px auto 0", padding: "0 20px" }}>
+              <div className="alert-banner warning">
+                <span>Scheduled maintenance mode is active. Some AI actions may be temporarily paused.</span>
+              </div>
+            </div>
+          )}
           {banner && (
             <div style={{ maxWidth: "1120px", width: "100%", margin: "14px auto 0", padding: "0 20px" }}>
               <div className={`alert-banner ${banner.type || "info"}`}>
@@ -1150,11 +1331,23 @@ export default function App() {
           <LandingView
             schemaColumns={schemaColumns}
             platformConfig={platformConfig}
+            homeResetKey={homeResetKey}
+            draftTopic={topic}
+            onDraftTopicChange={setTopic}
+            draftMatrixMode={mode}
+            onDraftMatrixModeChange={setMode}
             onOpenAuth={(initialMode) => setAuthModal({ mode: initialMode })}
+            onOpenContact={(tab) => setAboutContactTab(tab || "contact")}
           />
           <footer className="site-footer">
             <div>© {new Date().getFullYear()} SciMatrix · Zero-Hallucination Academic Research Studio</div>
             <div className="footer-links">
+              <button type="button" className="link-btn" onClick={() => setAboutContactTab("about")}>
+                About
+              </button>
+              <button type="button" className="link-btn" onClick={() => setAboutContactTab("contact")}>
+                Contact ({platformConfig?.site_profile?.contact_email || "mdsqkhan@gmail.com"})
+              </button>
               <a href="#faq" className="link-btn">FAQ</a>
               <button type="button" className="link-btn" onClick={() => setLegalDoc("terms")}>
                 Terms of Service
@@ -1225,88 +1418,86 @@ export default function App() {
 
           {/* Center Pane: Research Studio Canvas */}
           <main className="canvas-pane">
-            {/* Single Clean Canvas Header Bar */}
+            {/* Clean Minimal Top Bar with Progressive Disclosure for End Result */}
             <div className="canvas-header-bar">
               <div className="canvas-tabs" role="tablist" aria-label="Research Workspace Views">
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={viewMode === "upload"}
-                  className={`canvas-tab ${viewMode === "upload" ? "active" : ""}`}
-                  onClick={() => setViewMode("upload")}
+                  aria-selected={viewMode === "upload" && !useClassicSetup}
+                  className={`canvas-tab ${viewMode === "upload" && !useClassicSetup ? "active" : ""}`}
+                  onClick={handleGoHome}
+                  title="Return to Guided Home"
                 >
-                  <span>Sources Setup</span>
-                  <span className="canvas-tab-count">{papers.length}/{maxPapers}</span>
+                  <span>{viewMode === "workspace" || useClassicSetup ? "← Home" : "Home"}</span>
                 </button>
 
                 {results && (
-                  <>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={viewMode === "workspace" && activeTab === "matrix"}
-                      className={`canvas-tab ${viewMode === "workspace" && activeTab === "matrix" ? "active" : ""}`}
-                      onClick={() => openWorkspaceTab("matrix")}
-                    >
-                      <span>Study Matrix</span>
-                      <span className="canvas-tab-count">{results.matrices.length}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={viewMode === "workspace" && activeTab === "synthesis"}
-                      className={`canvas-tab ${viewMode === "workspace" && activeTab === "synthesis" ? "active" : ""}`}
-                      onClick={() => openWorkspaceTab("synthesis")}
-                    >
-                      <span>Synthesis</span>
-                      <span className="canvas-tab-count">{synthesisTotal}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={viewMode === "workspace" && activeTab === "hypothesis"}
-                      className={`canvas-tab ${viewMode === "workspace" && activeTab === "hypothesis" ? "active" : ""}`}
-                      onClick={() => openWorkspaceTab("hypothesis")}
-                    >
-                      <span>Hypothesis</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={viewMode === "workspace" && activeTab === "analytics"}
-                      className={`canvas-tab ${viewMode === "workspace" && activeTab === "analytics" ? "active" : ""}`}
-                      onClick={() => openWorkspaceTab("analytics")}
-                    >
-                      <span>Visual Graph</span>
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === "workspace" && activeTab === "matrix"}
+                    className={`canvas-tab ${viewMode === "workspace" && activeTab === "matrix" ? "active" : ""}`}
+                    onClick={() => openWorkspaceTab("matrix")}
+                  >
+                    <span>End Result · Study Matrix</span>
+                    <span className="canvas-tab-count">{results.matrices.length}</span>
+                  </button>
                 )}
 
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={viewMode === "workspace" && activeTab === "manuscript"}
-                  className={`canvas-tab ${viewMode === "workspace" && activeTab === "manuscript" ? "active" : ""}`}
-                  onClick={() => openWorkspaceTab("manuscript")}
-                >
-                  <span>Manuscript</span>
-                </button>
+                {(userProjects.length > 0 || activeProject) && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === "workspace" && activeTab === "overview"}
+                    className={`canvas-tab ${viewMode === "workspace" && activeTab === "overview" ? "active" : ""}`}
+                    onClick={() => openWorkspaceTab("overview")}
+                  >
+                    <span>Project Overview</span>
+                    {activeProject?.counts?.sessions ? (
+                      <span className="canvas-tab-count">{activeProject.counts.sessions}</span>
+                    ) : null}
+                  </button>
+                )}
 
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={viewMode === "workspace" && activeTab === "faq"}
-                  className={`canvas-tab ${viewMode === "workspace" && activeTab === "faq" ? "active" : ""}`}
-                  onClick={() => openWorkspaceTab("faq")}
-                >
-                  <span>FAQ</span>
-                </button>
+                {viewMode === "workspace" && (
+                  <button
+                    type="button"
+                    className="canvas-tab"
+                    onClick={() =>
+                      setIngestionModal({
+                        open: true,
+                        initialTab: "upload",
+                        workType: activeTab === "overview" ? "project" : "matrix",
+                        matrixMode: mode,
+                        projectStrategy: "auto",
+                      })
+                    }
+                  >
+                    <span>+ Add / Manage Papers</span>
+                    <span className="canvas-tab-count">{papers.length}/{maxPapers}</span>
+                  </button>
+                )}
               </div>
 
               <div className="canvas-header-actions">
+                {viewMode === "workspace" && (
+                  <button
+                    type="button"
+                    className={`studio-toolbar-btn ${
+                      advancedStudioOpen || ["synthesis", "hypothesis", "analytics", "manuscript"].includes(activeTab)
+                        ? "active"
+                        : ""
+                    }`}
+                    aria-expanded={advancedStudioOpen || ["synthesis", "hypothesis", "analytics", "manuscript"].includes(activeTab)}
+                    onClick={() => setAdvancedStudioOpen((prev) => !prev)}
+                    title="Open Synthesis, Hypothesis, Visual Graph, Orchestra & Custom Columns"
+                  >
+                    <span>
+                      Advanced Studio {advancedStudioOpen ? "▴" : "▾"}
+                    </span>
+                  </button>
+                )}
                 {viewMode === "workspace" && (activeTab === "matrix" || activeTab === "manuscript") && (
                   <button
                     type="button"
@@ -1314,7 +1505,7 @@ export default function App() {
                     onClick={() => handleOpenInFreshPage(activeTab)}
                     title={`Open ${activeTab === "matrix" ? "Study Matrix" : "Manuscript Studio"} in a fresh full-screen browser tab`}
                   >
-                    <span>↗ Open in Fresh Page</span>
+                    <span>↗ Fresh Page</span>
                   </button>
                 )}
                 {results && (
@@ -1329,13 +1520,85 @@ export default function App() {
                       shredding={shredding}
                       onShredPdfs={handleShredRawPdfs}
                       onOpenPrismaSnowball={() => setShowPrismaSnowball(true)}
-                      onOpenUpload={() => setViewMode("upload")}
+                      onOpenUpload={() =>
+                        setIngestionModal({
+                          open: true,
+                          initialTab: "upload",
+                          workType: "matrix",
+                          matrixMode: mode,
+                          projectStrategy: "auto",
+                        })
+                      }
                       onExportError={(msg) => setErrorMsg(msg)}
                     />
                   </Suspense>
                 )}
               </div>
             </div>
+
+            {/* Progressive Disclosure Advanced Studio Strip (collapsed on initial End Result for clean focus) */}
+            {viewMode === "workspace" &&
+              (advancedStudioOpen || ["synthesis", "hypothesis", "analytics", "manuscript"].includes(activeTab)) && (
+                <div className="advanced-studio-strip" role="navigation" aria-label="Advanced Research Studio Tools">
+                  <span className="adv-strip-label">ADVANCED STUDIO:</span>
+                  {results && (
+                    <>
+                      <button
+                        type="button"
+                        className={`adv-tool-pill ${activeTab === "synthesis" ? "active" : ""}`}
+                        onClick={() => openWorkspaceTab("synthesis")}
+                      >
+                        Cross-Synthesis ({synthesisTotal})
+                      </button>
+                      <button
+                        type="button"
+                        className={`adv-tool-pill ${activeTab === "hypothesis" ? "active" : ""}`}
+                        onClick={() => openWorkspaceTab("hypothesis")}
+                      >
+                        Hypothesis &amp; Stress-Test
+                      </button>
+                      <button
+                        type="button"
+                        className={`adv-tool-pill ${activeTab === "analytics" ? "active" : ""}`}
+                        onClick={() => openWorkspaceTab("analytics")}
+                      >
+                        Visual Graph
+                      </button>
+                      <button
+                        type="button"
+                        className={`adv-tool-pill ${showCustomExplorer ? "active" : ""}`}
+                        onClick={() => {
+                          openWorkspaceTab("matrix");
+                          setShowCustomExplorer((p) => !p);
+                        }}
+                      >
+                        Custom Column +
+                      </button>
+                      <button
+                        type="button"
+                        className="adv-tool-pill"
+                        onClick={() => setShowPrismaSnowball(true)}
+                      >
+                        PRISMA &amp; Snowball
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className={`adv-tool-pill ${activeTab === "manuscript" ? "active" : ""}`}
+                    onClick={() => openWorkspaceTab("manuscript")}
+                  >
+                    Orchestra Manuscript (.docx)
+                  </button>
+                  <button
+                    type="button"
+                    className="adv-tool-pill"
+                    onClick={() => setViewMode("upload")}
+                  >
+                    + New Start
+                  </button>
+                </div>
+              )}
 
             {/* Scrollable Center Canvas Body */}
             <div
@@ -1345,6 +1608,11 @@ export default function App() {
                   : ""
               }`}
             >
+              {platformConfig?.feature_flags?.maintenance_mode && (
+                <div className="alert-banner warning">
+                  <span>Scheduled maintenance mode is enabled by administrator. Background AI tasks may be paused.</span>
+                </div>
+              )}
               {platformConfig?.announcement_banner && (
                 <div className="announcement-strip">{platformConfig.announcement_banner}</div>
               )}
@@ -1358,48 +1626,134 @@ export default function App() {
                 </div>
               )}
 
-              {errorMsg && <div className="alert-banner error">{errorMsg}</div>}
+              {errorMsg && (
+                <div className="alert-banner error" role="alert">
+                  <span>{errorMsg}</span>
+                  <button type="button" className="btn-remove" onClick={handleDismissError} aria-label="Dismiss error" title="Dismiss">
+                    ✕
+                  </button>
+                </div>
+              )}
 
               {renderProgressAndArcade()}
 
+              {/* Quick Section Switcher Strip across Multi-Section Project Matrices */}
+              {viewMode === "workspace" &&
+                activeProject?.sessions?.length >= 2 &&
+                ["matrix", "synthesis", "hypothesis"].includes(activeTab) && (
+                  <div className="section-switcher-strip" role="navigation" aria-label="Switch Project Section Matrix">
+                    <button
+                      type="button"
+                      className="section-switch-pill overview"
+                      onClick={() => openWorkspaceTab("overview")}
+                    >
+                      📂 {activeProject.title} · All Sections Overview
+                    </button>
+                    {activeProject.sessions.map((ps, sIdx) => {
+                      const secNum = ps.section_order ?? sIdx + 1;
+                      const lbl = ps.section_title || ps.subtopic_label || ps.topic || `Section ${secNum}`;
+                      const isCur = ps.session_id === sessionId;
+                      return (
+                        <button
+                          key={ps.session_id}
+                          type="button"
+                          className={`section-switch-pill ${isCur ? "active" : ""}`}
+                          onClick={() => handleSelectHistorySession(ps.session_id)}
+                        >
+                          <span>{secNum}. {lbl.slice(0, 26)}</span>
+                          <span className="sec-mini-badge">{ps.extracted_count ?? ps.paper_count ?? 0}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
               {viewMode === "upload" ? (
-                <SetupPanel
-                  user={user}
-                  platformConfig={platformConfig}
-                  mode={mode}
-                  topic={topic}
-                  sessionId={sessionId}
-                  papers={papers}
-                  results={results}
-                  isProcessing={isProcessing}
-                  progressPercent={progressPercent}
-                  errorMsg={errorMsg}
-                  isConfidential={isConfidential}
-                  onConfidentialChange={handleConfidentialToggle}
-                  activeProject={activeProject}
-                  activeSubtopic={activeSubtopic}
-                  initialSearchQuery={searchQuerySeed}
-                  onOpenProjects={() => setShowProjects(true)}
-                  onClearProjectAttachment={() => {
-                    setActiveProject(null);
-                    setActiveSubtopic("");
-                  }}
-                  onTopicChange={setTopic}
-                  onModeSwitch={handleModeSwitch}
-                  onStartFresh={() => {
-                    if (!isProcessing) resetWorkspace();
-                  }}
-                  onUploadFiles={handleUploadFiles}
-                  onImportUrl={handleImportUrl}
-                  onDeletePaper={handleDeletePaper}
-                  onAnalyze={handleAnalyze}
-                  onOpenWorkspace={() => openWorkspaceTab("matrix")}
-                  onOpenBilling={() => setShowBilling(true)}
-                  onUserUpdated={(updated) => setUser(updated)}
-                />
+                useClassicSetup ? (
+                  <div>
+                    <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: "8px" }}>
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => setUseClassicSetup(false)}
+                      >
+                        ← Return to Minimalist Guided Start
+                      </button>
+                    </div>
+                    <SetupPanel
+                      user={user}
+                      platformConfig={platformConfig}
+                      mode={mode}
+                      topic={topic}
+                      sessionId={sessionId}
+                      papers={papers}
+                      results={results}
+                      isProcessing={isProcessing}
+                      progressPercent={progressPercent}
+                      errorMsg={errorMsg}
+                      isConfidential={isConfidential}
+                      onConfidentialChange={handleConfidentialToggle}
+                      activeProject={activeProject}
+                      activeSubtopic={activeSubtopic}
+                      initialSearchQuery={searchQuerySeed}
+                      onOpenProjects={() => setShowProjects(true)}
+                      onClearProjectAttachment={() => {
+                        setActiveProject(null);
+                        setActiveSubtopic("");
+                      }}
+                      onTopicChange={setTopic}
+                      onModeSwitch={handleModeSwitch}
+                      onStartFresh={() => {
+                        if (!isProcessing) resetWorkspace();
+                      }}
+                      onUploadFiles={handleUploadFiles}
+                      onImportUrl={handleImportUrl}
+                      onDeletePaper={handleDeletePaper}
+                      onClearAll={handleClearPdfsAndTopic}
+                      onDismissError={handleDismissError}
+                      onAnalyze={handleAnalyze}
+                      onOpenWorkspace={() => openWorkspaceTab("matrix")}
+                      onOpenBilling={() => setShowBilling(true)}
+                      onUserUpdated={(updated) => setUser(updated)}
+                    />
+                  </div>
+                ) : (
+                  <GuidedStartCanvas
+                    user={user}
+                    platformConfig={platformConfig}
+                    resetKey={homeResetKey}
+                    topic={topic}
+                    onTopicChange={setTopic}
+                    matrixMode={mode}
+                    onMatrixModeChange={handleModeSwitch}
+                    recentSessions={recentSessions}
+                    userProjects={userProjects}
+                    onOpenIngestion={({ workType, matrixMode, projectStrategy, preferredTab }) => {
+                      if (workType === "matrix" && matrixMode && matrixMode !== mode) {
+                        handleModeSwitch(matrixMode);
+                      }
+                      setIngestionModal({
+                        open: true,
+                        initialTab: preferredTab || "upload",
+                        workType: workType || "matrix",
+                        matrixMode: matrixMode || mode,
+                        projectStrategy: projectStrategy || "auto",
+                      });
+                    }}
+                    onOpenProjects={() => setShowProjects(true)}
+                    onOpenLibrary={() => setShowLibrary(true)}
+                    onOpenContact={(tab) => setAboutContactTab(tab || "contact")}
+                    onSelectRecentSession={(sid) => handleSelectHistorySession(sid)}
+                    onSelectRecentProject={(proj) => {
+                      setActiveProject(proj);
+                      openWorkspaceTab("overview");
+                    }}
+                    onClassicSetup={() => setUseClassicSetup(true)}
+                  />
+                )
               ) : activeTab === "faq" ? (
                 <FaqSection compact onOpenBilling={() => setShowBilling(true)} />
-              ) : !results && activeTab !== "manuscript" ? (
+              ) : !results && !["manuscript", "overview"].includes(activeTab) ? (
                 <div className="upload-dashboard-card" style={{ textAlign: "center", maxWidth: "620px", margin: "32px auto" }}>
                   <h2>No Matrix Generated Yet</h2>
                   <p style={{ color: "var(--text-muted)", fontSize: "0.86rem", margin: "8px 0 18px" }}>
@@ -1480,13 +1834,41 @@ export default function App() {
                     />
                   )}
 
+                  {activeTab === "overview" && (
+                    <ProjectOverviewPanel
+                      user={user}
+                      projects={userProjects}
+                      activeProjectId={activeProject?.id || results?.project_id || null}
+                      schemaColumns={schemaColumns}
+                      onSelectProject={(proj) => setActiveProject(proj)}
+                      onOpenSubtopicSession={(sessData, proj, subTitle) => {
+                        setActiveProject(proj);
+                        setActiveSubtopic(subTitle || "");
+                        applySessionPayload(sessData);
+                      }}
+                      onOpenIntakeBoard={(proj) => {
+                        if (proj) setActiveProject(proj);
+                        setShowProjects(true);
+                      }}
+                      onOpenOrchestra={(proj) => {
+                        if (proj) setActiveProject(proj);
+                        setOrchestraLaunchKey((k) => k + 1);
+                        openWorkspaceTab("manuscript");
+                      }}
+                      onOpenBilling={() => setShowBilling(true)}
+                      onInspectQuote={handleInspectQuote}
+                      onSelectPaper={setSelectedPaperIdx}
+                    />
+                  )}
+
                   {activeTab === "manuscript" && (
                     <ManuscriptStudio
                       user={user}
                       sessionId={sessionId}
                       projectId={activeProject?.id || results?.project_id || null}
-                      topic={topic || results?.topic || ""}
+                      topic={activeProject?.overarching_topic || topic || results?.topic || ""}
                       results={results}
+                      autoOpenOrchestraKey={orchestraLaunchKey}
                       onUserUpdated={(updated) => setUser(updated)}
                       onOpenBilling={() => setShowBilling(true)}
                     />
@@ -1520,6 +1902,47 @@ export default function App() {
       )}
 
       {/* Active Modals & Side Drawers */}
+      {aboutContactTab && (
+        <AboutContactModal
+          initialTab={aboutContactTab}
+          siteProfile={platformConfig?.site_profile}
+          onClose={() => setAboutContactTab(null)}
+        />
+      )}
+
+      {user && (
+        <IngestionModal
+          isOpen={Boolean(ingestionModal.open)}
+          initialTab={ingestionModal.initialTab}
+          workType={ingestionModal.workType}
+          matrixMode={ingestionModal.matrixMode || mode}
+          projectStrategy={ingestionModal.projectStrategy}
+          topic={topic}
+          onTopicChange={setTopic}
+          isConfidential={isConfidential}
+          onConfidentialChange={handleConfidentialToggle}
+          user={user}
+          sessionId={sessionId}
+          papers={papers}
+          maxPapers={maxPapers}
+          isProcessing={isProcessing}
+          onUploadFiles={handleUploadFiles}
+          onImportUrl={handleImportUrl}
+          onDeletePaper={handleDeletePaper}
+          onLaunchMatrix={() => handleAnalyze()}
+          onProjectCreated={(createdProj) => {
+            if (createdProj) {
+              setActiveProject(createdProj);
+              refreshUserProjects(createdProj.id);
+              setShowProjects(true);
+            }
+          }}
+          onUserUpdated={(updated) => setUser(updated)}
+          onOpenBilling={() => setShowBilling(true)}
+          onClose={() => setIngestionModal((prev) => ({ ...prev, open: false }))}
+        />
+      )}
+
       {authModal && (
         <AuthModal
           initialMode={authModal.mode}
@@ -1571,6 +1994,12 @@ export default function App() {
               setSearchQuerySeed(queryText);
               setViewMode("upload");
             }}
+            onOpenPaperOrchestra={(proj) => {
+              setActiveProject(proj);
+              setShowProjects(false);
+              setOrchestraLaunchKey((k) => k + 1);
+              openWorkspaceTab("manuscript");
+            }}
             onOpenLibrary={() => {
               setShowProjects(false);
               setShowLibrary(true);
@@ -1580,7 +2009,10 @@ export default function App() {
               setShowBilling(true);
             }}
             onUserUpdated={(updated) => setUser(updated)}
-            onClose={() => setShowProjects(false)}
+            onClose={() => {
+              setShowProjects(false);
+              refreshUserProjects();
+            }}
           />
         )}
 

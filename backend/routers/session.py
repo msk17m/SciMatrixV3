@@ -192,6 +192,55 @@ def create_session(
     }
 
 
+class UpdateSessionRequest(BaseModel):
+    is_confidential: Optional[bool] = Field(default=None)
+    clear_error: bool = Field(default=False)
+
+
+@router.patch("/sessions/{session_id}")
+def update_session(
+    session_id: str,
+    req: UpdateSessionRequest,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Lightweight owner-scoped session updates:
+    - `is_confidential`: toggles Zone 2 private-vault isolation for the session and its papers.
+    - `clear_error`: dismisses a persisted upstream failure message so it is not re-hydrated on reload.
+      A failed session that still holds extracted matrices becomes `partial`; otherwise it returns to `draft`.
+    """
+    sess = get_owned_session_or_404(db, session_id, current_user.id)
+
+    if req.is_confidential is not None:
+        if sess.status == "processing":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot change confidentiality while analysis is actively running.",
+            )
+        sess.is_confidential = bool(req.is_confidential)
+        for paper in sess.papers:
+            paper.is_confidential = bool(req.is_confidential)
+
+    if req.clear_error:
+        sess.error_message = None
+        if sess.status == "error":
+            has_matrices = any(
+                p.matrix_json and p.extraction_status == "done" for p in sess.papers
+            )
+            sess.status = "partial" if has_matrices else "draft"
+            sess.progress_message = None
+
+    db.commit()
+    return {
+        "ok": True,
+        "session_id": sess.id,
+        "status": sess.status,
+        "is_confidential": bool(sess.is_confidential),
+        "error_message": sess.error_message,
+    }
+
+
 @router.post("/sessions/{session_id}/shred-pdfs")
 def shred_session_pdfs_endpoint(
     session_id: str,

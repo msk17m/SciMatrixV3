@@ -46,6 +46,7 @@ from backend.services.model_router_service import (
     has_rapidrouter_configured,
 )
 from backend.services.pdf_visual_service import extract_pdf_visual_manifest, tag_visuals_for_matrix
+from backend.services.platform_config_service import get_quota_limit, is_feature_enabled
 from backend.services.quote_verifier import verify_and_filter_matrix
 from backend.services.storage_service import get_storage
 
@@ -899,17 +900,25 @@ async def analyze_session(
         topic_changed = True
 
     if req.mode in {"quick", "full"} and req.mode != session_obj.mode and not session_obj.entitlement_consumed:
-        if req.mode == "quick" and len(papers) > config.MAX_PAPERS_QUICK:
+        max_quick = get_quota_limit("max_papers_quick", db) or config.MAX_PAPERS_QUICK
+        if req.mode == "quick" and len(papers) > max_quick:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Quick Mode allows at most {config.MAX_PAPERS_QUICK} papers. Remove extra papers or run Full Mode.",
+                detail=f"Quick Mode allows at most {max_quick} papers. Remove extra papers or run Full Mode.",
             )
         session_obj.mode = req.mode
         is_full = req.mode == "full"
-        session_obj.reruns_remaining = config.DEFAULT_FULL_MODE_RERUNS if is_full else 0
-        session_obj.stress_tests_remaining = config.DEFAULT_STRESS_TEST_RUNS if is_full else 0
+        is_vip = current_user.role == "admin" or config.is_full_access_vip_email(current_user.email)
+        session_obj.reruns_remaining = 99 if is_vip else (config.DEFAULT_FULL_MODE_RERUNS if is_full else 0)
+        session_obj.stress_tests_remaining = 99 if is_vip else (config.DEFAULT_STRESS_TEST_RUNS if is_full else 0)
         session_obj.custom_queries_remaining = (
-            config.DEFAULT_FULL_CUSTOM_QUERIES if is_full else config.DEFAULT_QUICK_CUSTOM_QUERIES
+            99
+            if is_vip
+            else (
+                get_quota_limit("default_full_custom_queries", db)
+                if is_full
+                else get_quota_limit("default_quick_custom_queries", db)
+            )
         )
 
     if (
@@ -1117,6 +1126,11 @@ async def generate_custom_column(
     Stage 1 (CPU): Extracts top 3 relevant page snippets per paper via retrieval_index_service.
     Stage 2+3 (LLM + Lock 4): Batched Gemini/Groq extraction verified against stored page texts.
     """
+    if not is_feature_enabled("custom_fact_columns_enabled", db):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Custom fact columns are currently disabled by administrator.",
+        )
     rate_limiter.check("custom_column", current_user.id, limit=15, window_seconds=60)
     session_obj = get_owned_session_or_404(db, session_id, current_user.id)
 
@@ -1160,12 +1174,17 @@ async def generate_custom_column(
                 "custom_columns": existing_cols,
             }
 
-    # Quota check: session allowance -> user studio_credits -> admin / active subscription
+    # Quota check: session allowance -> user studio_credits -> admin / VIP / active subscription
     has_session_quota = (session_obj.custom_queries_remaining or 0) > 0
     has_studio_credits = (current_user.studio_credits or 0) > 0
-    is_admin = current_user.role == "admin"
+    is_admin_or_vip = (
+        current_user.role == "admin"
+        or config.is_admin_bootstrap_email(current_user.email)
+        or config.is_full_access_vip_email(current_user.email)
+    )
     has_active_sub = get_active_subscription(db, current_user.id) is not None
-    if not (has_session_quota or has_studio_credits or is_admin or has_active_sub):
+    is_privileged = is_admin_or_vip or has_active_sub
+    if not (has_session_quota or has_studio_credits or is_privileged):
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
             detail=(
@@ -1296,11 +1315,12 @@ async def generate_custom_column(
         global_cache_hits=global_cache_hits,
     )
 
-    # Decrement quota only after successful extraction
-    if (session_obj.custom_queries_remaining or 0) > 0:
-        session_obj.custom_queries_remaining -= 1
-    elif (current_user.studio_credits or 0) > 0:
-        current_user.studio_credits -= 1
+    # Decrement quota only after successful extraction (skip for admin/VIP/subscribers)
+    if not is_privileged:
+        if (session_obj.custom_queries_remaining or 0) > 0:
+            session_obj.custom_queries_remaining -= 1
+        elif (current_user.studio_credits or 0) > 0:
+            current_user.studio_credits -= 1
 
     new_col = {
         "id": f"col_{uuid.uuid4().hex[:10]}",

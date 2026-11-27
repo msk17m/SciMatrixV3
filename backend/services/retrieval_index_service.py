@@ -314,14 +314,21 @@ def sync_session_paper_to_library(
             .first()
         )
     if not existing and clean_doi:
-        existing = (
+        doi_matches = (
             db.query(LibraryPaperModel)
             .filter(
                 LibraryPaperModel.user_id == user_id,
                 LibraryPaperModel.doi == clean_doi,
             )
-            .first()
+            .all()
         )
+        norm_new = re.sub(r"[^a-z0-9]", "", title.lower())
+        for cand in doi_matches:
+            norm_cand = re.sub(r"[^a-z0-9]", "", (cand.title or "").lower())
+            # Upgrade Tier-2/3 metadata stubs via DOI or match exact title/hash, without collapsing distinct PDFs
+            if not cand.file_sha256 or cand.file_sha256 == paper_row.file_sha256 or norm_cand == norm_new:
+                existing = cand
+                break
 
     matrix_str = json.dumps(matrix_dict, ensure_ascii=False)
     tldr = _extract_matrix_tldr(matrix_dict)
